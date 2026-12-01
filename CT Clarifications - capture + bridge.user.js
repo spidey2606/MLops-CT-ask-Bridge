@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CT Clarifications - capture + bridge
 // @namespace    ct-clarifications
-// @version      0.5.3
+// @version      0.5.4
 // @homepageURL  https://ct-ask.beta.harmony.a2z.com/
 // @updateURL    https://ct-ask.beta.harmony.a2z.com/ct-bridge.user.js
 // @downloadURL  https://ct-ask.beta.harmony.a2z.com/ct-bridge.user.js
@@ -27,7 +27,7 @@
 
   // ---------- config ----------
   const CONTRACT_VERSION = '0.3.0';
-  const SCRIPT_VERSION = '0.5.3';
+  const SCRIPT_VERSION = '0.5.4';
   // Where the Clarify button opens the site. Harmony beta is the live site for now; switch to
   // https://ct-ask.harmony.a2z.com/ only if prod is ever deployed.
   const CT_SITE_URL = 'https://ct-ask.beta.harmony.a2z.com/';
@@ -35,7 +35,7 @@
   const BRIDGE_PAGES = ['https://ct-ask.beta.harmony.a2z.com/', 'https://ct-ask.harmony.a2z.com/'];
   const SP = 'https://amazon.sharepoint.com/sites/CTClarifications';
   const API = SP + '/_api';
-  const READ_LISTS = ['CT-Open', 'CT-Questions', 'CT-Roles', 'CT-Settings'];
+  const READ_LISTS = ['CT-Open', 'CT-Questions', 'CT-Roles', 'CT-Settings', 'CT-Availability'];
   // Doubt lists: create, update, delete, recycle.
   const WRITE_LISTS = ['CT-Open', 'CT-Questions'];
   // Admin tab (0.5.0): create/update on CT-Roles and CT-Settings too. SharePoint itself keeps these two lists
@@ -43,6 +43,12 @@
   const ADMIN_LISTS = ['CT-Roles', 'CT-Settings'];
   // 0.5.1: Marketplaces (text, e.g. "DE;FR;IT") = the MPs an auditor/SME answers for; empty = all.
   const ROLE_COLUMNS = ['Title', 'PersonName', 'Role', 'SlackMemberId', 'Active', 'Marketplaces'];
+  // 0.5.4: CT-Availability = one row per auditor/SME/admin (Title = alias, Status = Available/Away).
+  // Members can edit the list in SharePoint; the bridge only writes these two columns, and only your
+  // own row unless you are an Admin in CT-Roles. No deletes.
+  const AVAIL_LIST = 'CT-Availability';
+  const AVAIL_STATUSES = ['Available', 'Away'];
+  const ALIAS_RE = /^[a-z0-9._-]{1,64}$/;
   // The only CT-Settings rows the page may read. Webhook rows are returned as Id + Title only (so the Admin
   // Settings tab can replace them); their values stay inside the script. Unknown rows are never returned.
   const PUBLIC_SETTINGS = ['SlackChannel', 'AnyAuditorLabel', 'AppVersionMin', 'ReopenWindowHours',
@@ -196,9 +202,39 @@
       }
     }
   }
+  let spAlias = null;
+  async function currentAlias() {
+    if (!spAlias) spAlias = (await opWhoami()).alias;
+    return spAlias;
+  }
+  async function isAdmin(alias) {
+    const f = "Title eq '" + alias.replace(/'/g, "''") + "' and Role eq 'Admin' and Active eq 1";
+    const rows = parse(await req('GET', API + L('CT-Roles') + '/items?$select=Id&$top=1&$filter=' + encodeURIComponent(f), { headers: NOMETA })).value || [];
+    return rows.length > 0;
+  }
+  // CT-Availability writes: Title + Status only, a real status, and your own row unless you are an Admin.
+  async function checkAvailWrite(a, creating) {
+    const keys = Object.keys(a.fields);
+    const allowed = creating ? ['Title', 'Status'] : ['Status'];
+    const bad = keys.find((k) => !allowed.includes(k));
+    if (bad) throw new Error('Column not allowed on ' + AVAIL_LIST + ': ' + bad);
+    if (!AVAIL_STATUSES.includes(a.fields.Status)) throw new Error('Status must be Available or Away');
+    let target;
+    if (creating) {
+      target = String(a.fields.Title || '');
+      if (!ALIAS_RE.test(target)) throw new Error('Invalid alias: ' + target);
+      const dup = parse(await req('GET', API + L(AVAIL_LIST) + "/items?$select=Id&$filter=Title eq '" + target + "'", { headers: NOMETA })).value || [];
+      if (dup.length) throw new Error('Availability row already exists for ' + target);
+    } else {
+      target = String(parse(await req('GET', API + L(AVAIL_LIST) + '/items(' + a.id + ')?$select=Title', { headers: NOMETA })).Title || '').trim().toLowerCase();
+    }
+    const me = await currentAlias();
+    if (target !== me && !(await isAdmin(me))) throw new Error('Only an Admin can change someone else\'s status');
+  }
   async function opSpCreate(a) {
-    checkList(a.list, WRITE_LISTS.concat(ADMIN_LISTS)); checkFields(a.fields);
+    checkList(a.list, WRITE_LISTS.concat(ADMIN_LISTS, [AVAIL_LIST])); checkFields(a.fields);
     if (ADMIN_LISTS.includes(a.list)) checkAdminWrite(a, true);
+    if (a.list === AVAIL_LIST) await checkAvailWrite(a, true);
     if (a.list === 'CT-Settings') {
       // One row per setting: a second row would never be read (lookups use the first match).
       const t = String(a.fields.Title).replace(/'/g, "''");
@@ -216,8 +252,9 @@
   // ETags look like "3" or W/"3". Anything else is refused rather than sent as a header.
   const ETAG_RE = /^(W\/)?"[\x21\x23-\x7e]{1,64}"$/;
   async function opSpUpdate(a) {
-    checkList(a.list, WRITE_LISTS.concat(ADMIN_LISTS)); checkId(a.id); checkFields(a.fields);
+    checkList(a.list, WRITE_LISTS.concat(ADMIN_LISTS, [AVAIL_LIST])); checkId(a.id); checkFields(a.fields);
     if (ADMIN_LISTS.includes(a.list)) checkAdminWrite(a, false);
+    if (a.list === AVAIL_LIST) await checkAvailWrite(a, false);
     let ifMatch = '*';
     if (a.etag !== undefined && a.etag !== null && a.etag !== '') {
       if (typeof a.etag !== 'string' || !ETAG_RE.test(a.etag)) throw new Error('Invalid etag');
