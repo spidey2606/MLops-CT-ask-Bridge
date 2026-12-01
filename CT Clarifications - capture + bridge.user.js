@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CT Clarifications - capture + bridge
 // @namespace    ct-clarifications
-// @version      0.5.2
+// @version      0.5.3
 // @homepageURL  https://ct-ask.beta.harmony.a2z.com/
 // @updateURL    https://ct-ask.beta.harmony.a2z.com/ct-bridge.user.js
 // @downloadURL  https://ct-ask.beta.harmony.a2z.com/ct-bridge.user.js
@@ -27,7 +27,7 @@
 
   // ---------- config ----------
   const CONTRACT_VERSION = '0.3.0';
-  const SCRIPT_VERSION = '0.5.2';
+  const SCRIPT_VERSION = '0.5.3';
   // Where the Clarify button opens the site. Harmony beta is the live site for now; switch to
   // https://ct-ask.harmony.a2z.com/ only if prod is ever deployed.
   const CT_SITE_URL = 'https://ct-ask.beta.harmony.a2z.com/';
@@ -283,6 +283,13 @@
   }
 
   // ---------- Slack (0.5.0: three webhooks) ----------
+  // tag1..tag10 are Text variables in the any-auditor workflow (Slack refuses an empty Slack-user-ID variable),
+  // so each is sent as a mention code "<@U123>", which Slack shows as @name (0.5.3). Anything that is not a
+  // Slack member ID becomes '' so a tag can never carry other text (e.g. <!channel>).
+  function slackMention(v) {
+    const m = /^(?:<@)?([UW][A-Z0-9_-]{2,30})>?$/.exec(String(v == null ? '' : v).trim());
+    return m ? '<@' + m[1] + '>' : '';
+  }
   const hookCache = {};
   async function webhook(kind, optional) {
     const key = HOOK_KEYS[kind];
@@ -304,7 +311,7 @@
     let url = kind === 'dm' ? await webhook('dm') : await webhook(kind, true);
     if (!url) { kind = 'dm'; url = await webhook('dm'); }
     const payload = {};
-    for (const k of SLACK_FIELDS[kind]) payload[k] = String(a[k] == null ? '' : a[k]);
+    for (const k of SLACK_FIELDS[kind]) payload[k] = /^tag\d+$/.test(k) ? slackMention(a[k]) : String(a[k] == null ? '' : a[k]);
     try {
       await req('POST', url, { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), label: 'Slack webhook' });
     } catch (e) {
@@ -898,7 +905,7 @@
       add(r.SlackMemberId);
     }
     const f = {};
-    for (let i = 0; i < 10; i++) f['tag' + (i + 1)] = ids[i] || '';
+    for (let i = 0; i < 10; i++) f['tag' + (i + 1)] = ids[i] ? '<@' + ids[i] + '>' : '';
     return f;
   }
   function reminderPayload(d, due, roles, tagRule) {
