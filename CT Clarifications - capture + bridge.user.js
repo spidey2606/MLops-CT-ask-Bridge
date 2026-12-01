@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CT Clarifications - capture + bridge
 // @namespace    ct-clarifications
-// @version      0.5.1
+// @version      0.5.2
 // @homepageURL  https://ct-ask.beta.harmony.a2z.com/
 // @updateURL    https://ct-ask.beta.harmony.a2z.com/ct-bridge.user.js
 // @downloadURL  https://ct-ask.beta.harmony.a2z.com/ct-bridge.user.js
@@ -27,7 +27,7 @@
 
   // ---------- config ----------
   const CONTRACT_VERSION = '0.3.0';
-  const SCRIPT_VERSION = '0.5.1';
+  const SCRIPT_VERSION = '0.5.2';
   // Where the Clarify button opens the site. Harmony beta is the live site for now; switch to
   // https://ct-ask.harmony.a2z.com/ only if prod is ever deployed.
   const CT_SITE_URL = 'https://ct-ask.beta.harmony.a2z.com/';
@@ -46,11 +46,11 @@
   // The only CT-Settings rows the page may read. Webhook rows are returned as Id + Title only (so the Admin
   // Settings tab can replace them); their values stay inside the script. Unknown rows are never returned.
   const PUBLIC_SETTINGS = ['SlackChannel', 'AnyAuditorLabel', 'AppVersionMin', 'ReopenWindowHours',
-    'ReminderIntervalMin', 'ReminderMaxCount', 'RejectReasons', 'FieldValueRules'];
+    'ReminderIntervalMin', 'ReminderMaxCount', 'RejectReasons', 'FieldValueRules', 'AnyAuditorTags'];
   // Which webhook each Slack message goes to (0.5.0). 'dm' = the direct-message workflow.
   const HOOK_KEYS = { dm: 'SlackWebhookUrl', any: 'SlackChannelAnyWebhookUrl', accepted: 'SlackChannelAcceptedWebhookUrl' };
   const SECRET_SETTINGS = Object.values(HOOK_KEYS);
-  const SLACK_FIELDS = { dm: ['asker', 'recipient', 'headline', 'details', 'link'], any: ['asker', 'message', 'link'], accepted: ['auditor', 'asker', 'link'] };
+  const SLACK_FIELDS = { dm: ['asker', 'recipient', 'headline', 'details', 'link'], any: ['asker', 'message', 'link', 'tag1', 'tag2', 'tag3', 'tag4', 'tag5', 'tag6', 'tag7', 'tag8', 'tag9', 'tag10'], accepted: ['auditor', 'asker', 'link'] };
   const DRAFT_PREFIX = 'ctc_draft:';
   const CT_TAB_NAME = 'ct-clarifications';
   const DRAFT_TTL_MS = 24 * 60 * 60 * 1000;
@@ -411,7 +411,9 @@
     } catch (e) { return ''; }
   }
   const bodyText = () => document.body.innerText || '';
-  const convId = (t = bodyText()) => (t.match(/ID:\s*([0-9a-f-]{36})/i) || [])[1] || '';
+  // "ID: <uuid>"; if the "ID:" label was translated, the first UUID on the page (the ID itself never is) (0.5.2).
+  const convId = (t = bodyText()) => (t.match(/ID:\s*([0-9a-f-]{36})/i) || [])[1] ||
+    (t.match(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i) || [])[0] || '';
   // MP code from "You are annotating DE", or a "Marketplace: DE" line as a fallback. Also accepts 3-letter codes,
   // combined codes like "MX-ES" / "MX_ES" (the MP is the first part, MX) and locales like "en_GB" (the MP is GB).
   // Codes must be upper case so ordinary words ("for", "the") are never read as an MP.
@@ -429,6 +431,9 @@
     if (convId(t)) return 'conversation ID';
     if (/Annotating customer query #\d+/.test(t)) return '"Annotating customer query #"';
     if (t.includes('Progress:') && /(^|\n)\s*Customer\s*\n\s*\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC/.test(t)) return 'Customer messages';
+    // A translated page (or one where translate was undone and some text stayed translated) has none of the
+    // English text above; React's own data still holds the messages, untranslated (0.5.2).
+    try { if (messagesFromReact().length) return 'messages in the page data'; } catch (e) { /* not a React page */ }
     return '';
   }
   const currentTurn = (t = bodyText()) => +((t.match(/Annotating customer query #(\d+)/) || [])[1] || 0);
@@ -446,15 +451,54 @@
       const f = ch.flat();
       return f.length && f[0] && f[0].props && f[0].props.message && 'messageIndex' in f[0].props.message;
     });
-    if (!host) return null;
+    if (!host) return messagesFromFiberTree();
     const k = Object.keys(host).find((x) => x.startsWith('__reactFiber'));
     return host[k].memoizedProps.children.flat().map((c) => c && c.props && c.props.message).filter(Boolean);
   }
+  // React's own tree, reached from the page's root element (0.5.2). A page translator (C-Ops Page Translator,
+  // Google Translate) can rebuild the chat's HTML; the new elements carry no React data, but React's tree still
+  // holds every message, untranslated. Messages come back in page order, each once.
+  function reactRootFiber() {
+    const cands = [document.getElementById('root'), document.getElementById('app'), ...document.body.children];
+    for (const el of cands) {
+      if (!el) continue;
+      const k = Object.keys(el).find((x) => x.startsWith('__reactContainer'));
+      if (k && el[k]) return el[k].stateNode && el[k].stateNode.current ? el[k].stateNode.current : el[k];
+    }
+    return null;
+  }
+  function walkFibers(start, visit, max = 200000) {
+    const stack = [start]; let n = 0;
+    while (stack.length && n++ < max) {
+      const f = stack.pop();
+      if (!f) continue;
+      if (visit(f) === false) return;
+      if (f.sibling) stack.push(f.sibling);
+      if (f.child) stack.push(f.child);
+    }
+  }
+  function messagesFromFiberTree() {
+    const root = reactRootFiber();
+    if (!root) return null;
+    const seen = new Set(), out = [];
+    walkFibers(root, (f) => {
+      const m = f.memoizedProps && f.memoizedProps.message;
+      if (m && typeof m === 'object' && 'messageIndex' in m && (m.speaker === 'user' || m.speaker === 'bot') && !seen.has(m)) {
+        seen.add(m); out.push(m);
+      }
+    });
+    return out.length ? out : null;
+  }
   function messagesFromText() {
     const t = bodyText();
-    const start = t.indexOf('Progress:'), end = start < 0 ? -1 : t.indexOf('Submit Annotation', start);
+    const start = t.indexOf('Progress:');
     if (start < 0) return [];
-    const lines = t.slice(start, end > 0 ? end : undefined).split('\n').map((s) => s.trim());
+    // The chat ends where the annotation panel starts. Matched without regard to case ("Submit annotation" and
+    // "Submit Annotation" both occur) so the form, the Orbit Companion panel and the rest of the page never
+    // end up inside the last bot reply.
+    const rest = t.slice(start);
+    const stop = rest.search(/\n\s*(Submit annotation|Annotating customer query #|Park for Later)/i);
+    const lines = (stop > 0 ? rest.slice(0, stop) : rest).split('\n').map((s) => s.trim());
     const out = []; let cur = null; let idx = 0;
     const ts = /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC$/;
     const map = { responseSource: 'responseSource', llmIntent: 'llmIntent', llmWorkflow: 'llmWorkflow',
@@ -472,11 +516,20 @@
       const kv = ln.match(/^(responseSource|llmIntent|llmWorkflow|primary_offline_sub_intent|Tool Invoked|Origin Page|Origin Sub-Page|Is Pill Message|Page Source URL):\s*(.*)$/);
       if (kv && cur.speaker === 'bot') { cur[map[kv[1]]] = kv[2]; continue; }
       if (/^Progress:|^\d+%$/.test(ln)) continue;
+      if (END_OF_CHAT.test(ln)) break;
       cur.message += (cur.message ? '\n' : '') + ln;
     }
     return out;
   }
   const s = (v) => (v == null ? '' : String(v));
+  // Lines that are page furniture, never part of a message.
+  const END_OF_CHAT = /^(Submit annotation|Annotating customer query #|Park for Later|Tool Invoked Accurate\b|HVA Category\b)/i;
+  // Safety net for any path: a message is cut at the first page-furniture line.
+  function trimMessage(text) {
+    const lines = s(text).split('\n');
+    const i = lines.findIndex((l) => END_OF_CHAT.test(l.trim()));
+    return (i >= 0 ? lines.slice(0, i) : lines).join('\n').trim();
+  }
   // Turn = customer question + the bot reply that follows. A greeting before turn 1 is dropped.
   function buildTurns() {
     let msgs = null;
@@ -486,11 +539,12 @@
     for (const m of msgs) {
       if (m.speaker === 'user') {
         turns.push({ turn: turns.length + 1, customerAt: s(m.timestamp),
-          customer: s(m.message), bot: '', pageSourceUrl: '', toolInvoked: '', subIntent: '',
+          customer: trimMessage(m.message), bot: '', pageSourceUrl: '', toolInvoked: '', subIntent: '',
           meta: { responseSource: '', llmIntent: '', llmWorkflow: '', originPage: '', originSubPage: '', isPillMessage: 'false' } });
       } else if (m.speaker === 'bot' && turns.length) {
         const t = turns[turns.length - 1];
-        t.bot = t.bot ? t.bot + '\n\n' + s(m.message) : s(m.message);
+        const b = trimMessage(m.message);
+        t.bot = t.bot ? t.bot + '\n\n' + b : b;
         t.pageSourceUrl = s(m.pageSourceUrl) || t.pageSourceUrl;
         t.toolInvoked = s(m.toolInvocations) || t.toolInvoked;
         t.subIntent = s(m.primaryOfflineSubIntent) || t.subIntent;
@@ -503,7 +557,7 @@
   // The form block that holds one field's input (radio group, dropdown or text box), or null.
   function fieldBox(label, els) {
     const l = (els || [...document.querySelectorAll('label,span,div')])
-      .find((e) => e.textContent.replace(/\*/g, '').trim() === label && e.textContent.length < label.length + 6);
+      .find((e) => e.textContent.replace(/\*/g, '').trim().toLowerCase() === label.toLowerCase() && e.textContent.length < label.length + 6);
     if (!l) return null;
     let c = l;
     for (let i = 0; i < 6 && c; i++) { c = c.parentElement; if (c && c.querySelector('input,textarea,button')) break; }
@@ -525,8 +579,56 @@
     return PLACEHOLDER.test(v) ? '' : v;
   }
   function fieldValue(label, els) {
+    const r = reactFieldValues();
+    if (r && label in r) return r[label];
     const c = fieldBox(label, els);
     return c ? boxValue(c) : '';
+  }
+  // Field values straight from React (0.5.2). With a page translator on, the dropdown text on screen can be
+  // stale or translated (React updates elements the translator already swapped out), so "HVA Category" read
+  // from the page could say N/A or nothing after the annotator picked a value. React's props hold the real
+  // pick. Finds each form field by its label prop, then the first value-holding control inside it.
+  function nodeText(n) {
+    if (n == null || typeof n === 'boolean') return '';
+    if (typeof n === 'string' || typeof n === 'number') return String(n);
+    if (Array.isArray(n)) return n.map(nodeText).join('');
+    return n.props ? nodeText(n.props.children) : '';
+  }
+  const optLabel = (o) => (o && typeof o === 'object' ? s(o.label != null ? o.label : o.value) : s(o));
+  function controlValue(field) {
+    let found;
+    walkFibers(field.child, (f) => {
+      const p = f.memoizedProps;
+      if (!p || typeof p !== 'object') return true;
+      if ('selectedOption' in p) { found = p.selectedOption ? optLabel(p.selectedOption) : ''; return false; }
+      if (Array.isArray(p.items) && 'value' in p && typeof p.onChange === 'function') {
+        const it = p.items.find((x) => x && x.value === p.value);
+        found = it ? optLabel(it) : (p.value == null ? '' : s(p.value)); return false;
+      }
+      if (typeof p.value === 'string' && typeof p.onChange === 'function' && f.type === 'textarea') { found = p.value.trim(); return false; }
+      if (typeof p.value === 'string' && typeof p.onChange === 'function' && typeof f.type !== 'string' && 'rows' in p) {
+        found = p.value.trim(); return false;
+      }
+      return true;
+    }, 3000);
+    if (found !== undefined && PLACEHOLDER.test(found)) found = '';
+    return found;
+  }
+  function reactFieldValues() {
+    try {
+      const root = reactRootFiber();
+      if (!root) return null;
+      const want = new Map(FIELD_LABELS.map((f) => [f.toLowerCase(), f]));
+      const out = {};
+      walkFibers(root, (f) => {
+        const p = f.memoizedProps;
+        if (p && typeof p === 'object' && p.label != null && typeof f.type !== 'string') {
+          const name = want.get(nodeText(p.label).replace(/\*/g, '').trim().toLowerCase());
+          if (name && !(name in out)) { const v = controlValue(f); if (v !== undefined) out[name] = v; }
+        }
+      });
+      return Object.keys(out).length ? out : null;
+    } catch (e) { return null; }
   }
 
   // ---------- per-turn values + field options (0.5.0) ----------
@@ -564,6 +666,8 @@
       const c = fieldBox(f, els);
       if (c && c.querySelector('input,textarea,button')) out[f] = { value: boxValue(c), options: boxOptions(c) };
     }
+    const r = reactFieldValues();
+    if (r) for (const f of Object.keys(r)) out[f] = { value: r[f], options: out[f] ? out[f].options : [] };
     return out;
   }
   // Options are kept per marketplace (ctc_fieldopts:<MP>): DE values must not show up on an MX doubt.
@@ -654,7 +758,8 @@
     const conv = convId(text);
     const cur = currentTurn(text) || 1;
     const els = [...document.querySelectorAll('label,span,div')];
-    const fieldValues = Object.fromEntries(FIELD_LABELS.map((f) => [f, fieldValue(f, els)]));
+    const rv = reactFieldValues() || {};
+    const fieldValues = Object.fromEntries(FIELD_LABELS.map((f) => [f, f in rv ? rv[f] : (() => { const c = fieldBox(f, els); return c ? boxValue(c) : ''; })()]));
     let fieldOptions = {};
     try { fieldOptions = rememberOptions(readForm(), marketplace(text)); } catch (e) { /* options are optional */ }
     const draft = {
@@ -757,7 +862,46 @@
     const turns = [...new Set(splitList(d.Turns).map(Number).filter((n) => Number.isInteger(n)))].sort((a, b) => a - b);
     return turns.length > 1 ? 'Turns ' + turns.join(', ') : 'Turn ' + sv(d.QueryNumber);
   }
-  function reminderPayload(d, due, roles) {
+  // Who an any-auditor post tags (0.5.2). Same rules as the site's anyTags.ts: CT-Settings AnyAuditorTags =
+  // {"roles":["Auditor"],"extra":["alias","U0.."]}; missing/unreadable = all active Auditors. Extras first,
+  // then active people in the picked roles who answer for the doubt's marketplace (Admins: all). Asker left out.
+  const TAG_ROLES = ['Auditor', 'SME', 'Admin'];
+  const isSlackId = (x) => /^[UW][A-Z0-9]{6,}$/.test(sv(x).trim());
+  function parseTagRule(raw) {
+    const def = { roles: ['Auditor'], extra: [] };
+    if (!raw || !sv(raw).trim()) return def;
+    try {
+      const v = JSON.parse(raw);
+      const roles = Array.isArray(v.roles) ? TAG_ROLES.filter((r) => v.roles.includes(r)) : def.roles;
+      const extra = Array.isArray(v.extra) ? v.extra.filter((x) => typeof x === 'string').map((x) => (isSlackId(x) ? x.trim() : x.trim().toLowerCase())).filter((x) => x) : [];
+      return { roles, extra };
+    } catch (e) { return def; }
+  }
+  function tagFields(rule, roles, mp, askerAlias) {
+    const active = roles.filter((r) => r.Active === true && sv(r.SlackMemberId).trim() !== '').sort((a, b) => a.Id - b.Id);
+    const byAlias = (a) => active.find((r) => sv(r.Title).trim().toLowerCase() === a);
+    const me = sv(askerAlias).trim().toLowerCase();
+    const seen = new Set();
+    const ids = [];
+    const add = (id) => { const k = sv(id).trim(); if (k && !seen.has(k)) { seen.add(k); ids.push(k); } };
+    const mine = me ? byAlias(me) : null;
+    if (mine) seen.add(sv(mine.SlackMemberId).trim());
+    for (const x of rule.extra) {
+      if (isSlackId(x)) add(x);
+      else { const m = byAlias(x); if (m) add(m.SlackMemberId); }
+    }
+    const want = sv(mp).trim().toUpperCase();
+    for (const r of active) {
+      if (!rule.roles.includes(r.Role) || sv(r.Title).trim().toLowerCase() === me) continue;
+      const mps = sv(r.Marketplaces).split(/[;,\s]+/).map((x) => x.trim().toUpperCase()).filter((x) => x);
+      if (r.Role !== 'Admin' && want && mps.length && !mps.includes(want)) continue;
+      add(r.SlackMemberId);
+    }
+    const f = {};
+    for (let i = 0; i < 10; i++) f['tag' + (i + 1)] = ids[i] || '';
+    return f;
+  }
+  function reminderPayload(d, due, roles, tagRule) {
     const active = roles.filter((r) => r.Active === true && sv(r.SlackMemberId).trim() !== '');
     const admin = active.find((r) => r.Role === 'Admin');
     if (!admin) return null; // same rule as the site: without an Admin nothing is claimed or sent
@@ -765,18 +909,20 @@
     const m = askerA ? active.find((r) => sv(r.Title).trim().toLowerCase() === askerA) : null;
     const asker = m ? m.SlackMemberId : admin ? admin.SlackMemberId : '';
     if (!asker) return null;
-    const suffix = m ? '' : ' (for ' + askerA + ')';
+    const note = m ? '' : '(for ' + askerA + ') ';
     const link = CT_SITE_URL + '#/doubt/' + sv(d.DoubtId);
     const details = sv(d.ConversationId) + ' · ' + doubtTurnText(d) + ' of ' + sv(d.TurnCount) + ' · ' + sv(d.Marketplace) + ' · ' + doubtLabel(d);
+    // DM wording (0.5.2): the workflow prints {asker} {headline} {recipient} and the link.
     if (due.kind === 'remind') {
-      // Channel post; recipient/headline/details are only used if the channel workflow is not set up (DM fallback).
-      return { channel: 'any', asker, link, details,
+      // Channel post; recipient/headline are only used if the channel workflow is not set up (DM fallback).
+      return Object.assign({ channel: 'any', asker, link, details,
         message: 'asked a doubt that is still waiting. Any available auditor can take it. (Reminder ' + due.count + ' of ' + due.max + ')',
         recipient: admin.SlackMemberId,
-        headline: askerA + "'s doubt is still waiting for an auditor (reminder " + due.count + ' of ' + due.max + ').' + suffix };
+        headline: note + 'has a doubt still waiting for an auditor (reminder ' + due.count + ' of ' + due.max + '). Fallback to' },
+        tagFields(tagRule, roles, d.Marketplace, askerA));
     }
     return { asker, recipient: admin.SlackMemberId, link, details,
-      headline: 'No auditor took ' + askerA + "'s doubt after " + due.count + ' reminders.' + suffix };
+      headline: note + 'has a doubt no auditor took after ' + due.count + ' reminders. Over to' };
   }
   // One pass. Returns the number of reminders sent. Several abc-mlops tabs share one pass per 5 minutes.
   async function remindPass(now = Date.now()) {
@@ -784,17 +930,17 @@
     if (now - last < REMIND_EVERY_MS - 30 * 1000) return 0;
     GM_setValue(REMIND_LOCK, now);
     const set = {};
-    for (const r of await settingsQuery({ filter: "Title eq 'ReminderIntervalMin' or Title eq 'ReminderMaxCount'" })) set[r.Title] = r.SettingValue;
+    for (const r of await settingsQuery({ filter: "Title eq 'ReminderIntervalMin' or Title eq 'ReminderMaxCount' or Title eq 'AnyAuditorTags'" })) set[r.Title] = r.SettingValue;
     const rules = { intervalMin: numSetting(set.ReminderIntervalMin, 30, 5, 24 * 60), maxCount: Math.floor(numSetting(set.ReminderMaxCount, 3, 0, 20)) };
     if (rules.maxCount <= 0) return 0;
     const items = await getItems('CT-Open', ['$filter=' + encodeURIComponent("AssignedTo eq 'ANY'"), '$top=5000'], Infinity);
     const due = items.map((d) => [d, dueReminder(d, rules, now)]).filter((x) => x[1]);
     if (!due.length) return 0;
-    const roles = await getItems('CT-Roles', ['$select=Id,Title,Role,SlackMemberId,Active', '$top=5000'], Infinity);
+    const roles = await getItems('CT-Roles', ['$select=Id,Title,Role,SlackMemberId,Active,Marketplaces', '$top=5000'], Infinity);
     let sent = 0;
     for (const [d, r] of due) {
       try {
-        const p = reminderPayload(d, r, roles);
+        const p = reminderPayload(d, r, roles, parseTagRule(set.AnyAuditorTags));
         // Without an ETag the claim is not safe (two tabs could both send), so skip.
         if (!p || !d.__etag) continue;
         const at = new Date(now).toISOString();
@@ -825,6 +971,9 @@
 
     const w = document.createElement('div');
     w.id = 'ctc-clarify';
+    // Page translators must leave the button alone (0.5.2).
+    w.setAttribute('translate', 'no');
+    w.className = 'notranslate';
     w.style.display = 'none';
     w.innerHTML =
       '<button class="ctc-pill" type="button" title="Ask an auditor about this conversation">Clarify' +
@@ -895,6 +1044,12 @@
     let shown = null;
     const check = () => {
       if (document.hidden) return;
+      // Translating or undoing translate can make the page rebuild and drop the button: put it back (0.5.2).
+      if (!w.isConnected && document.body) {
+        document.body.appendChild(w);
+        shown = null;
+        console.info('CT bridge: Clarify button was removed by the page, added back');
+      }
       const sign = conversationSign();
       const want = !!sign;
       if (want === shown) return;
