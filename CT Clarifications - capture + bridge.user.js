@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CT Clarifications - capture + bridge
 // @namespace    ct-clarifications
-// @version      0.5.4
+// @version      0.5.5
 // @homepageURL  https://ct-ask.beta.harmony.a2z.com/
 // @updateURL    https://ct-ask.beta.harmony.a2z.com/ct-bridge.user.js
 // @downloadURL  https://ct-ask.beta.harmony.a2z.com/ct-bridge.user.js
@@ -27,7 +27,7 @@
 
   // ---------- config ----------
   const CONTRACT_VERSION = '0.3.0';
-  const SCRIPT_VERSION = '0.5.4';
+  const SCRIPT_VERSION = '0.5.5';
   // Where the Clarify button opens the site. Harmony beta is the live site for now; switch to
   // https://ct-ask.harmony.a2z.com/ only if prod is ever deployed.
   const CT_SITE_URL = 'https://ct-ask.beta.harmony.a2z.com/';
@@ -556,9 +556,15 @@
         out.push(cur); i++; continue;
       }
       if (!cur || !ln) continue;
-      if (/^(Not annotated|Annotated|← Annotating|LLM Metadata:|Message Metadata:)/.test(ln)) continue;
+      // Status badges and metadata headings. Any case: a page translator writes "Not Annotated" (0.5.5).
+      if (/^(not\s+annotated|annotated|←?\s*annotating|llm metadata:|message metadata:)\s*$/i.test(ln) ||
+          /^(llm|message) metadata:/i.test(ln)) continue;
       const kv = ln.match(/^(responseSource|llmIntent|llmWorkflow|primary_offline_sub_intent|Tool Invoked|Origin Page|Origin Sub-Page|Is Pill Message|Page Source URL):\s*(.*)$/);
       if (kv && cur.speaker === 'bot') { cur[map[kv[1]]] = kv[2]; continue; }
+      // The same keys after a translator split or reworded them ("Answer Source", "LLMintent", "LLM Workflow").
+      const tk = cur.speaker === 'bot' && ln.match(/^([A-Za-z][A-Za-z _-]{2,30}):\s*(.*)$/);
+      const tkey = tk && TRANSLATED_KEYS[tk[1].toLowerCase().replace(/[\s_-]+/g, '')];
+      if (tkey) { cur[tkey] = tk[2]; continue; }
       if (/^Progress:|^\d+%$/.test(ln)) continue;
       if (END_OF_CHAT.test(ln)) break;
       cur.message += (cur.message ? '\n' : '') + ln;
@@ -566,6 +572,10 @@
     return out;
   }
   const s = (v) => (v == null ? '' : String(v));
+  // Metadata keys as a translator may print them, squashed to lower case with no spaces (0.5.5).
+  const TRANSLATED_KEYS = { responsesource: 'responseSource', answersource: 'responseSource', llmintent: 'llmIntent',
+    llmworkflow: 'llmWorkflow', primaryofflinesubintent: 'primaryOfflineSubIntent', toolinvoked: 'toolInvocations',
+    originpage: 'originPage', originsubpage: 'originSubPage', ispillmessage: 'isPillMessage', pagesourceurl: 'pageSourceUrl' };
   // Lines that are page furniture, never part of a message.
   const END_OF_CHAT = /^(Submit annotation|Annotating customer query #|Park for Later|Tool Invoked Accurate\b|HVA Category\b)/i;
   // Safety net for any path: a message is cut at the first page-furniture line.
