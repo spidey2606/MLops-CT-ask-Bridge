@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CT Clarifications - capture + bridge
 // @namespace    ct-clarifications
-// @version      0.5.5
+// @version      0.6.1
 // @homepageURL  https://ct-ask.beta.harmony.a2z.com/
 // @updateURL    https://ct-ask.beta.harmony.a2z.com/ct-bridge.user.js
 // @downloadURL  https://ct-ask.beta.harmony.a2z.com/ct-bridge.user.js
@@ -27,7 +27,7 @@
 
   // ---------- config ----------
   const CONTRACT_VERSION = '0.3.0';
-  const SCRIPT_VERSION = '0.5.5';
+  const SCRIPT_VERSION = '0.6.1';
   // Where the Clarify button opens the site. Harmony beta is the live site for now; switch to
   // https://ct-ask.harmony.a2z.com/ only if prod is ever deployed.
   const CT_SITE_URL = 'https://ct-ask.beta.harmony.a2z.com/';
@@ -52,7 +52,11 @@
   // The only CT-Settings rows the page may read. Webhook rows are returned as Id + Title only (so the Admin
   // Settings tab can replace them); their values stay inside the script. Unknown rows are never returned.
   const PUBLIC_SETTINGS = ['SlackChannel', 'AnyAuditorLabel', 'AppVersionMin', 'ReopenWindowHours',
-    'ReminderIntervalMin', 'ReminderMaxCount', 'RejectReasons', 'FieldValueRules', 'AnyAuditorTags'];
+    'ReminderIntervalMin', 'ReminderMaxCount', 'RejectReasons', 'FieldValueRules', 'AnyAuditorTags', 'TrendsSampleSize'];
+  // 0.6.1: rows only the top admin may read or create (site domain/root.ts ROOT_ALIASES). Returned only when
+  // the page names the row by Title and the signed-in alias is in ROOT_ALIASES, so normal loads never fetch it.
+  const ROOT_SETTINGS = ['RootEditLog'];
+  const ROOT_ALIASES = ['piyushts'];
   // Which webhook each Slack message goes to (0.5.0). 'dm' = the direct-message workflow.
   const HOOK_KEYS = { dm: 'SlackWebhookUrl', any: 'SlackChannelAnyWebhookUrl', accepted: 'SlackChannelAcceptedWebhookUrl' };
   const SECRET_SETTINGS = Object.values(HOOK_KEYS);
@@ -166,11 +170,14 @@
   async function settingsQuery(a) {
     const rows = await getItems('CT-Settings', ['$select=Id,Title,SettingValue', '$top=5000'], Infinity);
     const titles = a.filter ? filterTitles(a.filter) : null;
+    const wantsRoot = !!titles && titles.some((t) => ROOT_SETTINGS.includes(t));
+    const rootOk = wantsRoot && (await isRootUser());
     const out = [];
     for (const r of rows) {
       const t = String(r.Title || '');
       if (titles && !titles.includes(t)) continue;
       if (PUBLIC_SETTINGS.includes(t)) out.push({ Id: r.Id, Title: t, SettingValue: r.SettingValue, __etag: r.__etag });
+      else if (ROOT_SETTINGS.includes(t) && rootOk) out.push({ Id: r.Id, Title: t, SettingValue: r.SettingValue, __etag: r.__etag });
       else if (SECRET_SETTINGS.includes(t)) out.push({ Id: r.Id, Title: t, __etag: r.__etag });
     }
     return out;
@@ -197,7 +204,7 @@
       const allowed = creating ? ['Title', 'SettingValue'] : ['SettingValue'];
       const bad = keys.find((k) => !allowed.includes(k));
       if (bad) throw new Error('Column not allowed on CT-Settings: ' + bad);
-      if (creating && !PUBLIC_SETTINGS.concat(SECRET_SETTINGS).includes(String(a.fields.Title))) {
+      if (creating && !PUBLIC_SETTINGS.concat(SECRET_SETTINGS, ROOT_SETTINGS).includes(String(a.fields.Title))) {
         throw new Error('Setting not allowed: ' + String(a.fields.Title));
       }
     }
@@ -206,6 +213,9 @@
   async function currentAlias() {
     if (!spAlias) spAlias = (await opWhoami()).alias;
     return spAlias;
+  }
+  async function isRootUser() {
+    return ROOT_ALIASES.includes(await currentAlias());
   }
   async function isAdmin(alias) {
     const f = "Title eq '" + alias.replace(/'/g, "''") + "' and Role eq 'Admin' and Active eq 1";
@@ -234,6 +244,9 @@
   async function opSpCreate(a) {
     checkList(a.list, WRITE_LISTS.concat(ADMIN_LISTS, [AVAIL_LIST])); checkFields(a.fields);
     if (ADMIN_LISTS.includes(a.list)) checkAdminWrite(a, true);
+    if (a.list === 'CT-Settings' && ROOT_SETTINGS.includes(String(a.fields.Title)) && !(await isRootUser())) {
+      throw new Error('Setting not allowed: ' + String(a.fields.Title));
+    }
     if (a.list === AVAIL_LIST) await checkAvailWrite(a, true);
     if (a.list === 'CT-Settings') {
       // One row per setting: a second row would never be read (lookups use the first match).
@@ -346,7 +359,8 @@
   async function sendSlack(a) {
     let kind = a.channel === 'any' || a.channel === 'accepted' ? a.channel : 'dm';
     let url = kind === 'dm' ? await webhook('dm') : await webhook(kind, true);
-    if (!url) { kind = 'dm'; url = await webhook('dm'); }
+    // 0.6.1: on fallback the channel 'asker' is the raiser, so the DM uses `actor` (who acted) when the page sends it.
+    if (!url) { kind = 'dm'; url = await webhook('dm'); if (a.actor) a = Object.assign({}, a, { asker: a.actor }); }
     const payload = {};
     for (const k of SLACK_FIELDS[kind]) payload[k] = /^tag\d+$/.test(k) ? slackMention(a[k]) : String(a[k] == null ? '' : a[k]);
     try {
@@ -435,7 +449,7 @@
     });
     // Announce repeatedly until the site's first request arrives (or 10 s): the site may start listening after
     // our first post. The site keeps the first valid ready, so repeats are harmless.
-    const ready = () => window.postMessage({ ns: 'ctc', type: 'ready', version: CONTRACT_VERSION }, location.origin);
+    const ready = () => window.postMessage({ ns: 'ctc', type: 'ready', version: CONTRACT_VERSION, scriptVersion: SCRIPT_VERSION }, location.origin);
     let tries = 0;
     const tick = () => { if (ponged || tries++ >= 40) return; ready(); setTimeout(tick, 250); };
     tick();
@@ -443,7 +457,7 @@
   }
 
   // ---------- abc-mlops capture (same reading logic as v0.1.0) ----------
-  const FIELD_LABELS = ['Tool Invoked Accurate', 'HVA Category', 'Interaction Type', 'Static Response Type',
+  const FIELD_LABELS = ['Tool Invoked Accurate', 'Expected Tool Invocation', 'HVA Category', 'Interaction Type', 'Static Response Type',
     'Customer Service Routing', 'Response Content Accurate', 'Negative Customer Feedback Classification',
     'Expected Response', 'Observations'];
 
@@ -474,7 +488,7 @@
   function conversationSign(t = bodyText()) {
     if (convId(t)) return 'conversation ID';
     if (/Annotating customer query #\d+/.test(t)) return '"Annotating customer query #"';
-    if (t.includes('Progress:') && /(^|\n)\s*Customer\s*\n\s*\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC/.test(t)) return 'Customer messages';
+    if (t.includes('Progress:') && /(^|\n)\s*Customer\s+(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC|\d{12,13}\b)/.test(t)) return 'Customer messages';
     // A translated page (or one where translate was undone and some text stayed translated) has none of the
     // English text above; React's own data still holds the messages, untranslated (0.5.2).
     try { if (messagesFromReact().length) return 'messages in the page data'; } catch (e) { /* not a React page */ }
@@ -544,7 +558,11 @@
     const stop = rest.search(/\n\s*(Submit annotation|Annotating customer query #|Park for Later)/i);
     const lines = (stop > 0 ? rest.slice(0, stop) : rest).split('\n').map((s) => s.trim());
     const out = []; let cur = null; let idx = 0;
-    const ts = /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC$/;
+    // Timestamps are "2026-11-30 09:00:00 UTC" or epoch milliseconds ("1796147243598", 0.6.0).
+    const ts = /^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC|\d{12,13})$/;
+    // The same header on one line: "Customer 1796147243598 NEGATIVE Not annotated" (0.6.0).
+    const head = /^(Customer|Bot)\s+(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC|\d{12,13})\b(.*)$/;
+    const FEEDBACK = /^(NEGATIVE|POSITIVE|UNKNOWN)$/;
     const map = { responseSource: 'responseSource', llmIntent: 'llmIntent', llmWorkflow: 'llmWorkflow',
       primary_offline_sub_intent: 'primaryOfflineSubIntent', 'Tool Invoked': 'toolInvocations', 'Origin Page': 'originPage',
       'Origin Sub-Page': 'originSubPage', 'Is Pill Message': 'isPillMessage', 'Page Source URL': 'pageSourceUrl' };
@@ -555,16 +573,20 @@
         cur = { speaker: ln === 'Customer' ? 'user' : 'bot', timestamp: lines[i + 1], messageIndex: idx, message: '' };
         out.push(cur); i++; continue;
       }
+      const h = ln.match(head);
+      if (h) {
+        if (h[1] === 'Customer') idx++;
+        cur = { speaker: h[1] === 'Customer' ? 'user' : 'bot', timestamp: h[2], messageIndex: idx, message: '' };
+        const fb = h[3].match(/\b(NEGATIVE|POSITIVE)\b/);
+        if (fb) cur.feedback = fb[1];
+        out.push(cur); continue;
+      }
       if (!cur || !ln) continue;
-      // Status badges and metadata headings. Any case: a page translator writes "Not Annotated" (0.5.5).
-      if (/^(not\s+annotated|annotated|←?\s*annotating|llm metadata:|message metadata:)\s*$/i.test(ln) ||
-          /^(llm|message) metadata:/i.test(ln)) continue;
+      // abc-mlops's feedback badge ("NEGATIVE") is data, not message text (0.6.0).
+      if (FEEDBACK.test(ln)) { cur.feedback = ln; continue; }
+      if (/^(Not annotated|Annotated|← Annotating|LLM Metadata:|Message Metadata:)/.test(ln)) continue;
       const kv = ln.match(/^(responseSource|llmIntent|llmWorkflow|primary_offline_sub_intent|Tool Invoked|Origin Page|Origin Sub-Page|Is Pill Message|Page Source URL):\s*(.*)$/);
       if (kv && cur.speaker === 'bot') { cur[map[kv[1]]] = kv[2]; continue; }
-      // The same keys after a translator split or reworded them ("Answer Source", "LLMintent", "LLM Workflow").
-      const tk = cur.speaker === 'bot' && ln.match(/^([A-Za-z][A-Za-z _-]{2,30}):\s*(.*)$/);
-      const tkey = tk && TRANSLATED_KEYS[tk[1].toLowerCase().replace(/[\s_-]+/g, '')];
-      if (tkey) { cur[tkey] = tk[2]; continue; }
       if (/^Progress:|^\d+%$/.test(ln)) continue;
       if (END_OF_CHAT.test(ln)) break;
       cur.message += (cur.message ? '\n' : '') + ln;
@@ -572,10 +594,10 @@
     return out;
   }
   const s = (v) => (v == null ? '' : String(v));
-  // Metadata keys as a translator may print them, squashed to lower case with no spaces (0.5.5).
-  const TRANSLATED_KEYS = { responsesource: 'responseSource', answersource: 'responseSource', llmintent: 'llmIntent',
-    llmworkflow: 'llmWorkflow', primaryofflinesubintent: 'primaryOfflineSubIntent', toolinvoked: 'toolInvocations',
-    originpage: 'originPage', originsubpage: 'originSubPage', ispillmessage: 'isPillMessage', pagesourceurl: 'pageSourceUrl' };
+  // "true" / "false", or '' when abc-mlops gives no value (0.6.0: blank is unknown, not "No").
+  const pillValue = (v) => (String(v) === 'true' ? 'true' : String(v) === 'false' ? 'false' : '');
+  // abc-mlops sets feedback on both messages of a turn (NEGATIVE, or UNKNOWN for none). A real value wins.
+  const pickFeedback = (...vs) => vs.map(s).find((v) => v && v.toUpperCase() !== 'UNKNOWN') || vs.map(s).find((v) => v) || '';
   // Lines that are page furniture, never part of a message.
   const END_OF_CHAT = /^(Submit annotation|Annotating customer query #|Park for Later|Tool Invoked Accurate\b|HVA Category\b)/i;
   // Safety net for any path: a message is cut at the first page-furniture line.
@@ -594,7 +616,8 @@
       if (m.speaker === 'user') {
         turns.push({ turn: turns.length + 1, customerAt: s(m.timestamp),
           customer: trimMessage(m.message), bot: '', pageSourceUrl: '', toolInvoked: '', subIntent: '',
-          meta: { responseSource: '', llmIntent: '', llmWorkflow: '', originPage: '', originSubPage: '', isPillMessage: 'false' } });
+          meta: { responseSource: '', llmIntent: '', llmWorkflow: '', originPage: '', originSubPage: '', isPillMessage: '',
+            feedback: s(m.feedback), contactType: s(m.contactType), userIntent: s(m.userIntent), offlineSubIntent: '' } });
       } else if (m.speaker === 'bot' && turns.length) {
         const t = turns[turns.length - 1];
         const b = trimMessage(m.message);
@@ -602,20 +625,61 @@
         t.pageSourceUrl = s(m.pageSourceUrl) || t.pageSourceUrl;
         t.toolInvoked = s(m.toolInvocations) || t.toolInvoked;
         t.subIntent = s(m.primaryOfflineSubIntent) || t.subIntent;
+        const was = t.meta || {};
         t.meta = { responseSource: s(m.responseSource), llmIntent: s(m.llmIntent), llmWorkflow: s(m.llmWorkflow),
-          originPage: s(m.originPage), originSubPage: s(m.originSubPage), isPillMessage: String(m.isPillMessage) === 'true' ? 'true' : 'false' };
+          originPage: s(m.originPage), originSubPage: s(m.originSubPage), isPillMessage: pillValue(m.isPillMessage),
+          feedback: pickFeedback(was.feedback, m.feedback), contactType: s(m.contactType) || s(was.contactType),
+          userIntent: s(m.userIntent) || s(was.userIntent), offlineSubIntent: s(m.offlineSubIntent) || s(was.offlineSubIntent) };
       }
     }
     return turns;
   }
   // The form block that holds one field's input (radio group, dropdown or text box), or null.
+  // Where each field's label sits, found in one pass per read (the reader runs after every click and key).
+  // Label element = the innermost one holding just the label text: a wrapper around a text box has the same
+  // text (an <input> adds none), and taking the wrapper would put the box inside the "label".
+  const FORM_INDEX = new WeakMap();
+  function formIndex(els) {
+    const list = els || [...document.querySelectorAll('label,span,div')];
+    const have = FORM_INDEX.get(list);
+    if (have) return have;
+    const want = new Map(FIELD_LABELS.map((f) => [f.toLowerCase(), f]));
+    const maxLen = Math.max(...FIELD_LABELS.map((f) => f.length)) + 6;
+    const hits = new Map();
+    for (const e of list) {
+      const tc = e.textContent;
+      if (tc.length >= maxLen) continue;
+      const f = want.get(tc.replace(/\*/g, '').trim().toLowerCase());
+      if (!f || tc.length >= f.length + 6) continue;
+      if (!hits.has(f)) hits.set(f, []);
+      hits.get(f).push(e);
+    }
+    const labels = new Map();
+    for (const [f, hs] of hits) labels.set(f, hs.find((h) => !hs.some((o) => o !== h && h.contains(o))) || null);
+    const ix = { labels, all: [...document.body.querySelectorAll('*')] };
+    FORM_INDEX.set(list, ix);
+    return ix;
+  }
+  // One field's part of the form: the elements after its label and before the next field's label (0.6.0).
+  // Searching outward from the label reached a block holding several fields, so a field could read another
+  // field's radio answer or choices. Returned as a small stand-in with querySelector / querySelectorAll.
   function fieldBox(label, els) {
-    const l = (els || [...document.querySelectorAll('label,span,div')])
-      .find((e) => e.textContent.replace(/\*/g, '').trim().toLowerCase() === label.toLowerCase() && e.textContent.length < label.length + 6);
+    const { labels, all } = formIndex(els);
+    const l = labels.get(label);
     if (!l) return null;
-    let c = l;
-    for (let i = 0; i < 6 && c; i++) { c = c.parentElement; if (c && c.querySelector('input,textarea,button')) break; }
-    return c || null;
+    const from = all.indexOf(l);
+    if (from < 0) return null;
+    let to = all.length;
+    for (const [f, o] of labels) {
+      if (f === label || !o || l.contains(o)) continue;
+      const at = all.indexOf(o);
+      if (at > from && at < to) to = at;
+    }
+    const part = all.slice(from + 1, to).filter((e) => !l.contains(e));
+    return {
+      querySelector: (sel) => part.find((e) => e.matches(sel)) || null,
+      querySelectorAll: (sel) => part.filter((e) => e.matches(sel)),
+    };
   }
   function radioText(r) {
     const lab = r.closest('label') || (r.parentElement && r.parentElement.parentElement);
@@ -628,6 +692,9 @@
     if (chk) return radioText(chk);
     const ta = c.querySelector('textarea');
     if (ta) return ta.value.trim();
+    // One-line text box, e.g. Expected Tool Invocation (0.6.0).
+    const inp = c.querySelector('input:not([type=radio]):not([type=checkbox]):not([type=hidden])');
+    if (inp) return inp.value.trim();
     const b = c.querySelector('button');
     const v = b ? b.textContent.trim() : '';
     return PLACEHOLDER.test(v) ? '' : v;
@@ -660,6 +727,10 @@
         found = it ? optLabel(it) : (p.value == null ? '' : s(p.value)); return false;
       }
       if (typeof p.value === 'string' && typeof p.onChange === 'function' && f.type === 'textarea') { found = p.value.trim(); return false; }
+      // One-line text box (Expected Tool Invocation), 0.6.0.
+      if (typeof p.value === 'string' && typeof p.onChange === 'function' && f.type === 'input' && !/^(radio|checkbox|hidden)$/i.test(s(p.type))) {
+        found = p.value.trim(); return false;
+      }
       if (typeof p.value === 'string' && typeof p.onChange === 'function' && typeof f.type !== 'string' && 'rows' in p) {
         found = p.value.trim(); return false;
       }
@@ -692,7 +763,9 @@
   // open), so the site can offer the same values when an auditor disagrees.
   const TURNVALS_PREFIX = 'ctc_turnvals:';
   const TURNVALS_TTL_MS = 3 * 24 * 60 * 60 * 1000;
-  const OPTS_KEY = 'ctc_fieldopts';
+  // New key in 0.6.0: lists saved by 0.5.x under 'ctc_fieldopts:<MP>' could hold other fields' choices.
+  const OPTS_KEY = 'ctc_fieldopts2';
+  const OLD_OPTS_PREFIX = 'ctc_fieldopts:';
   const MAX_OPTS = 200;
   function optionText(o) {
     const lab = o.querySelector('[class*="awsui_label"]');
@@ -724,7 +797,7 @@
     if (r) for (const f of Object.keys(r)) out[f] = { value: r[f], options: out[f] ? out[f].options : [] };
     return out;
   }
-  // Options are kept per marketplace (ctc_fieldopts:<MP>): DE values must not show up on an MX doubt.
+  // Options are kept per marketplace (ctc_fieldopts2:<MP>): DE values must not show up on an MX doubt.
   function rememberOptions(form, mp) {
     const key = mp ? OPTS_KEY + ':' + String(mp).toUpperCase() : '';
     if (!key) return {};
@@ -780,6 +853,7 @@
   function cleanupTurnVals() {
     try {
       for (const k of GM_listValues()) {
+        if (String(k).startsWith(OLD_OPTS_PREFIX)) { GM_deleteValue(k); continue; }
         if (!String(k).startsWith(TURNVALS_PREFIX)) continue;
         const v = GM_getValue(k, null);
         if (!v || typeof v.at !== 'number' || Date.now() - v.at > TURNVALS_TTL_MS) GM_deleteValue(k);
