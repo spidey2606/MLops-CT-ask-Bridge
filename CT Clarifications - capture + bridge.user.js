@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CT Clarifications - capture + bridge
 // @namespace    ct-clarifications
-// @version      0.7.0
+// @version      0.7.1
 // @homepageURL  https://ct-ask.beta.harmony.a2z.com/
 // @updateURL    https://ct-ask.beta.harmony.a2z.com/ct-bridge.user.js
 // @downloadURL  https://ct-ask.beta.harmony.a2z.com/ct-bridge.user.js
@@ -27,7 +27,9 @@
 
   // ---------- config ----------
   const CONTRACT_VERSION = '0.3.0';
-  const SCRIPT_VERSION = '0.7.0';
+  // 0.7.1 (2026-12-19): marketplace fix. A language code in the abc-mlops header ("You are annotating EN")
+  // is not a marketplace, so the marketplace comes from the chat's store page (amazon.de -> DE) instead.
+  const SCRIPT_VERSION = '0.7.1';
   // Where the Clarify button opens the site. Harmony beta is the live site for now; switch to
   // https://ct-ask.harmony.a2z.com/ only if prod is ever deployed.
   const CT_SITE_URL = 'https://ct-ask.beta.harmony.a2z.com/';
@@ -559,14 +561,29 @@
   // combined codes like "MX-ES" / "MX_ES" (the MP is the first part, MX) and locales like "en_GB" (the MP is GB).
   // Codes must be upper case so ordinary words ("for", "the") are never read as an MP.
   // GB is saved as UK, the name the team uses everywhere (2026-12-17).
+  // 2026-12-19: a language code is never a marketplace. "EN-DE" is DE; a lone "EN" (or any code that is not a
+  // marketplace we know) gives way to the marketplace of the store page in the chat (amazon.de -> DE), so DE
+  // chats were saved as "EN". A code we do not know is kept only when the chat has no store page.
   const MP_ALIASES = { GB: 'UK' };
-  function marketplace(t = bodyText()) {
+  const DOMAIN_MP = { com: 'US', 'co.uk': 'UK', in: 'IN', 'co.jp': 'JP', ca: 'CA', 'com.mx': 'MX', de: 'DE', fr: 'FR', it: 'IT', es: 'ES' };
+  function mpFromUrl(url) {
+    try {
+      const m = /(?:^|\.)amazon\.([a-z.]+)$/.exec(new URL(String(url || '').trim()).hostname.toLowerCase());
+      return (m && DOMAIN_MP[m[1]]) || '';
+    } catch (e) { return ''; }
+  }
+  function marketplace(t = bodyText(), turns = null) {
     const code = '([A-Z]{2,3}(?:[-_][A-Z]{2,4})?|[a-z]{2}[-_][A-Z]{2})\\b';
     const m = t.match(new RegExp('You are annotating\\s+' + code)) || t.match(new RegExp('\\bMarketplace:\\s*' + code));
-    if (!m) return '';
-    const v = m[1];
-    const mp = /^[a-z]{2}[-_][A-Z]{2}$/.test(v) ? v.slice(3) : v.split(/[-_]/)[0];
-    return MP_ALIASES[mp] || mp;
+    const v = m ? m[1] : '';
+    const parts = (/^[a-z]{2}[-_][A-Z]{2}$/.test(v) ? [v.slice(3)] : v ? v.split(/[-_]/) : []).map((p) => MP_ALIASES[p] || p);
+    const known = parts.find((p) => MP_TEAM[p]);
+    if (known) return known;
+    // Only read the chat when the header did not name a marketplace (the usual page never gets here).
+    let chat = turns;
+    if (!chat) { try { chat = buildTurns(); } catch (e) { chat = []; } }
+    const fromPage = (chat || []).map((x) => mpFromUrl(x.pageSourceUrl)).find(Boolean);
+    return fromPage || parts[0] || '';
   }
   // Why the page counts as a conversation ('' = it does not). The usual sign is the "ID: <uuid>" line; the
   // query header or Customer messages under "Progress:" also count, so a missing or reformatted ID line
@@ -977,9 +994,10 @@
     const rv = reactFieldValues() || {};
     const fieldValues = Object.fromEntries(FIELD_LABELS.map((f) => [f, f in rv ? rv[f] : (() => { const c = fieldBox(f, els); return c ? boxValue(c) : ''; })()]));
     let fieldOptions = {};
-    try { fieldOptions = rememberOptions(readForm(), marketplace(text)); } catch (e) { /* options are optional */ }
+    const mp = marketplace(text, turns);
+    try { fieldOptions = rememberOptions(readForm(), mp); } catch (e) { /* options are optional */ }
     const draft = {
-      sourceTool: 'abc-mlops', conversationId: conv, marketplace: marketplace(text), accountFlags: accountFlags(),
+      sourceTool: 'abc-mlops', conversationId: conv, marketplace: mp, accountFlags: accountFlags(),
       currentTurn: cur, annotatorAlias: myAlias(), fieldValues, turns,
       fieldValuesByTurn: valuesByTurn(conv, cur, fieldValues, turns.length), fieldOptions, bridgeVersion: SCRIPT_VERSION,
     };
