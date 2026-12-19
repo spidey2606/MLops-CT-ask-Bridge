@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CT Clarifications - capture + bridge
 // @namespace    ct-clarifications
-// @version      0.6.1
+// @version      0.7.0
 // @homepageURL  https://ct-ask.beta.harmony.a2z.com/
 // @updateURL    https://ct-ask.beta.harmony.a2z.com/ct-bridge.user.js
 // @downloadURL  https://ct-ask.beta.harmony.a2z.com/ct-bridge.user.js
@@ -27,7 +27,7 @@
 
   // ---------- config ----------
   const CONTRACT_VERSION = '0.3.0';
-  const SCRIPT_VERSION = '0.6.1';
+  const SCRIPT_VERSION = '0.7.0';
   // Where the Clarify button opens the site. Harmony beta is the live site for now; switch to
   // https://ct-ask.harmony.a2z.com/ only if prod is ever deployed.
   const CT_SITE_URL = 'https://ct-ask.beta.harmony.a2z.com/';
@@ -35,14 +35,28 @@
   const BRIDGE_PAGES = ['https://ct-ask.beta.harmony.a2z.com/', 'https://ct-ask.harmony.a2z.com/'];
   const SP = 'https://amazon.sharepoint.com/sites/CTClarifications';
   const API = SP + '/_api';
-  const READ_LISTS = ['CT-Open', 'CT-Questions', 'CT-Roles', 'CT-Settings', 'CT-Availability'];
+  // 0.7.0 team split: US/UK/IN doubts live in their own lists, doubts that cross the two teams in the
+  // Shared lists. EU4/CA/MX keeps CT-Open / CT-Questions. SharePoint permissions decide who can read which.
+  const TEAM_LISTS = {
+    'eu4-ca-mx': { open: 'CT-Open', questions: 'CT-Questions' },
+    'us-uk-in': { open: 'CT-Open-USUKIN', questions: 'CT-Questions-USUKIN' },
+    shared: { open: 'CT-Open-Shared', questions: 'CT-Questions-Shared' },
+  };
+  const OPEN_LISTS = Object.values(TEAM_LISTS).map((t) => t.open);
   // Doubt lists: create, update, delete, recycle.
-  const WRITE_LISTS = ['CT-Open', 'CT-Questions'];
+  const WRITE_LISTS = OPEN_LISTS.concat(Object.values(TEAM_LISTS).map((t) => t.questions));
+  const READ_LISTS = WRITE_LISTS.concat(['CT-Roles', 'CT-Settings', 'CT-Availability']);
+  // Same as the site's domain/teams.ts TEAMS (GB is turned into UK on capture).
+  const MP_TEAM = { US: 'us-uk-in', UK: 'us-uk-in', GB: 'us-uk-in', IN: 'us-uk-in', JP: 'us-uk-in',
+    CA: 'eu4-ca-mx', MX: 'eu4-ca-mx', DE: 'eu4-ca-mx', FR: 'eu4-ca-mx', IT: 'eu4-ca-mx', ES: 'eu4-ca-mx' };
+  const TEAM_CHANNEL = { 'eu4-ca-mx': '#ct-clarifications', 'us-uk-in': '#ct-clarifications-us-uk-in' };
   // Admin tab (0.5.0): create/update on CT-Roles and CT-Settings too. SharePoint itself keeps these two lists
   // read-only for Members, so only site owners (Admins) can actually write them; the bridge also limits the columns.
   const ADMIN_LISTS = ['CT-Roles', 'CT-Settings'];
   // 0.5.1: Marketplaces (text, e.g. "DE;FR;IT") = the MPs an auditor/SME answers for; empty = all.
-  const ROLE_COLUMNS = ['Title', 'PersonName', 'Role', 'SlackMemberId', 'Active', 'Marketplaces'];
+  // 0.7.0: Scope (text: us-uk-in / eu4-ca-mx / all) = which team's doubts a person sees. Only the top admin
+  // may write it (it decides access), see checkScopeWrite.
+  const ROLE_COLUMNS = ['Title', 'PersonName', 'Role', 'SlackMemberId', 'Active', 'Marketplaces', 'Scope'];
   // 0.5.4: CT-Availability = one row per auditor/SME/admin (Title = alias, Status = Available/Away).
   // Members can edit the list in SharePoint; the bridge only writes these two columns, and only your
   // own row unless you are an Admin in CT-Roles. No deletes.
@@ -52,14 +66,18 @@
   // The only CT-Settings rows the page may read. Webhook rows are returned as Id + Title only (so the Admin
   // Settings tab can replace them); their values stay inside the script. Unknown rows are never returned.
   const PUBLIC_SETTINGS = ['SlackChannel', 'AnyAuditorLabel', 'AppVersionMin', 'ReopenWindowHours',
-    'ReminderIntervalMin', 'ReminderMaxCount', 'RejectReasons', 'FieldValueRules', 'AnyAuditorTags', 'TrendsSampleSize'];
+    'ReminderIntervalMin', 'ReminderMaxCount', 'RejectReasons', 'FieldValueRules', 'AnyAuditorTags', 'TrendsSampleSize',
+    // 0.7.0: release switches, the SharePoint group names for the access check, and the US/UK/IN Slack rows.
+    'TeamSplit', 'AuditorTime', 'TeamSpGroups', 'SlackChannel-USUKIN', 'AnyAuditorTags-USUKIN'];
   // 0.6.1: rows only the top admin may read or create (site domain/root.ts ROOT_ALIASES). Returned only when
   // the page names the row by Title and the signed-in alias is in ROOT_ALIASES, so normal loads never fetch it.
   const ROOT_SETTINGS = ['RootEditLog'];
   const ROOT_ALIASES = ['piyushts'];
   // Which webhook each Slack message goes to (0.5.0). 'dm' = the direct-message workflow.
   const HOOK_KEYS = { dm: 'SlackWebhookUrl', any: 'SlackChannelAnyWebhookUrl', accepted: 'SlackChannelAcceptedWebhookUrl' };
-  const SECRET_SETTINGS = Object.values(HOOK_KEYS);
+  // 0.7.0: the US/UK/IN team has its own three workflows, same names + "-USUKIN".
+  const TEAM_SUFFIX = { 'us-uk-in': '-USUKIN' };
+  const SECRET_SETTINGS = Object.values(HOOK_KEYS).concat(Object.values(HOOK_KEYS).map((k) => k + '-USUKIN'));
   const SLACK_FIELDS = { dm: ['asker', 'recipient', 'headline', 'details', 'link'], any: ['asker', 'message', 'link', 'tag1', 'tag2', 'tag3', 'tag4', 'tag5', 'tag6', 'tag7', 'tag8', 'tag9', 'tag10'], accepted: ['auditor', 'asker', 'link'] };
   const DRAFT_PREFIX = 'ctc_draft:';
   const CT_TAB_NAME = 'ct-clarifications';
@@ -222,6 +240,12 @@
     const rows = parse(await req('GET', API + L('CT-Roles') + '/items?$select=Id&$top=1&$filter=' + encodeURIComponent(f), { headers: NOMETA })).value || [];
     return rows.length > 0;
   }
+  // 0.7.0: Scope decides which team's doubts someone sees, so only the top admin may set it.
+  async function checkScopeWrite(a) {
+    if (a.list === 'CT-Roles' && Object.prototype.hasOwnProperty.call(a.fields, 'Scope') && !(await isRootUser())) {
+      throw new Error('Only the top admin can change Scope');
+    }
+  }
   // CT-Availability writes: Title + Status only, a real status, and your own row unless you are an Admin.
   async function checkAvailWrite(a, creating) {
     const keys = Object.keys(a.fields);
@@ -244,6 +268,7 @@
   async function opSpCreate(a) {
     checkList(a.list, WRITE_LISTS.concat(ADMIN_LISTS, [AVAIL_LIST])); checkFields(a.fields);
     if (ADMIN_LISTS.includes(a.list)) checkAdminWrite(a, true);
+    await checkScopeWrite(a);
     if (a.list === 'CT-Settings' && ROOT_SETTINGS.includes(String(a.fields.Title)) && !(await isRootUser())) {
       throw new Error('Setting not allowed: ' + String(a.fields.Title));
     }
@@ -267,6 +292,7 @@
   async function opSpUpdate(a) {
     checkList(a.list, WRITE_LISTS.concat(ADMIN_LISTS, [AVAIL_LIST])); checkId(a.id); checkFields(a.fields);
     if (ADMIN_LISTS.includes(a.list)) checkAdminWrite(a, false);
+    await checkScopeWrite(a);
     if (a.list === AVAIL_LIST) await checkAvailWrite(a, false);
     let ifMatch = '*';
     if (a.etag !== undefined && a.etag !== null && a.etag !== '') {
@@ -306,7 +332,10 @@
   }
   async function opSpRecycleBin() {
     const dirs = {};
-    for (const l of WRITE_LISTS) dirs[await listDir(l)] = l;
+    for (const l of WRITE_LISTS) {
+      // 0.7.0: a team list that is not created yet (or that this person cannot open) is skipped.
+      try { dirs[await listDir(l)] = l; } catch (e) { if (l === 'CT-Open' || l === 'CT-Questions') throw e; }
+    }
     const sel = '$select=Id,Title,LeafName,DirName,DeletedByEmail,DeletedByName,DeletedDate';
     const rows = parse(await req('GET', API + '/web/RecycleBin?' + sel, { headers: NOMETA })).value || [];
     const out = [];
@@ -341,9 +370,12 @@
     return m ? '<@' + m[1] + '>' : '';
   }
   const hookCache = {};
-  async function webhook(kind, optional) {
-    const key = HOOK_KEYS[kind];
-    const c = hookCache[kind];
+  // 0.7.0: team 'us-uk-in' reads the "-USUKIN" rows; anything else reads today's rows (EU4/CA/MX).
+  async function webhook(kind, optional, team) {
+    const suffix = TEAM_SUFFIX[team] || '';
+    const key = HOOK_KEYS[kind] + suffix;
+    const ck = kind + suffix;
+    const c = hookCache[ck];
     if (c && Date.now() - c.at < 5 * 60 * 1000) return c.url;
     const rows = parse(await req('GET', API + L('CT-Settings') + "/items?$select=Title,SettingValue&$filter=Title eq '" + key + "'", { headers: NOMETA })).value || [];
     const url = rows.length ? String(rows[0].SettingValue || '').trim() : '';
@@ -351,28 +383,50 @@
       if (optional) return '';
       throw new Error('No valid ' + key + ' in CT-Settings');
     }
-    hookCache[kind] = { url, at: Date.now() };
+    hookCache[ck] = { url, at: Date.now() };
     return url;
   }
   // Channel posts (any / accepted) go to their own workflow. If that workflow is not set up yet, the message
   // falls back to the direct-message workflow (the page always fills recipient/headline/details for it).
   async function sendSlack(a) {
     let kind = a.channel === 'any' || a.channel === 'accepted' ? a.channel : 'dm';
-    let url = kind === 'dm' ? await webhook('dm') : await webhook(kind, true);
+    // 0.7.0: no fallback across teams. A US/UK/IN message with no US/UK/IN workflow fails with the row name,
+    // so it never lands in the other team's channel.
+    const team = TEAM_SUFFIX[a.team] ? a.team : '';
+    let url = kind === 'dm' ? await webhook('dm', false, team) : await webhook(kind, true, team);
     // 0.6.1: on fallback the channel 'asker' is the raiser, so the DM uses `actor` (who acted) when the page sends it.
-    if (!url) { kind = 'dm'; url = await webhook('dm'); if (a.actor) a = Object.assign({}, a, { asker: a.actor }); }
+    if (!url) { kind = 'dm'; url = await webhook('dm', false, team); if (a.actor) a = Object.assign({}, a, { asker: a.actor }); }
     const payload = {};
     for (const k of SLACK_FIELDS[kind]) payload[k] = /^tag\d+$/.test(k) ? slackMention(a[k]) : String(a[k] == null ? '' : a[k]);
     try {
       await req('POST', url, { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), label: 'Slack webhook' });
     } catch (e) {
-      delete hookCache[kind]; // a replaced webhook is picked up on the next send, not 5 minutes later
+      delete hookCache[kind + (TEAM_SUFFIX[team] || '')]; // a replaced webhook is picked up on the next send, not 5 minutes later
       throw e;
     }
     return {};
   }
   async function opSlack(a) {
     return sendSlack(a);
+  }
+
+  // 0.7.0 access check (top admin only): who is in a SharePoint group, as alias + name.
+  const GROUP_RE = /^[A-Za-z0-9][A-Za-z0-9 ._()\/-]{0,99}$/;
+  async function opSpGroupUsers(a) {
+    if (!(await isRootUser())) throw new Error('Only the top admin can read SharePoint groups');
+    const g = String(a.group || '');
+    if (!GROUP_RE.test(g)) throw new Error('Invalid group name');
+    const u = API + "/web/sitegroups/getbyname('" + encodeURIComponent(g.replace(/'/g, "''")) + "')/users?$select=Title,Email,LoginName&$top=5000";
+    const rows = parse(await req('GET', u, { headers: NOMETA })).value || [];
+    const out = [];
+    for (const r of rows) {
+      // People only: an email, or a "i:0#.f|membership|alias@..." login. Claims like "c:0(.s|true" are skipped.
+      const src = String(r.Email || '') || ((/\|membership\|([^|]+)$/i.exec(String(r.LoginName || '')) || [])[1] || '');
+      const alias = String(src || '').replace(/@.*$/, '').trim().toLowerCase();
+      if (!ALIAS_RE.test(alias)) continue; // groups can hold other groups or system accounts
+      out.push({ alias, name: String(r.Title || alias) });
+    }
+    return out;
   }
 
   function cleanupDrafts() {
@@ -400,6 +454,7 @@
   const OPS = {
     whoami: opWhoami, getDraft: opGetDraft, spQuery: opSpQuery, spCreate: opSpCreate, spUpdate: opSpUpdate, spDelete: opSpDelete,
     slack: opSlack, spRecycle: opSpRecycle, spRecycleBin: opSpRecycleBin, spRestore: opSpRestore,
+    spGroupUsers: opSpGroupUsers,
   };
 
   function isBridgePage() {
@@ -475,12 +530,15 @@
   // MP code from "You are annotating DE", or a "Marketplace: DE" line as a fallback. Also accepts 3-letter codes,
   // combined codes like "MX-ES" / "MX_ES" (the MP is the first part, MX) and locales like "en_GB" (the MP is GB).
   // Codes must be upper case so ordinary words ("for", "the") are never read as an MP.
+  // GB is saved as UK, the name the team uses everywhere (2026-12-17).
+  const MP_ALIASES = { GB: 'UK' };
   function marketplace(t = bodyText()) {
     const code = '([A-Z]{2,3}(?:[-_][A-Z]{2,4})?|[a-z]{2}[-_][A-Z]{2})\\b';
     const m = t.match(new RegExp('You are annotating\\s+' + code)) || t.match(new RegExp('\\bMarketplace:\\s*' + code));
     if (!m) return '';
     const v = m[1];
-    return /^[a-z]{2}[-_][A-Z]{2}$/.test(v) ? v.slice(3) : v.split(/[-_]/)[0];
+    const mp = /^[a-z]{2}[-_][A-Z]{2}$/.test(v) ? v.slice(3) : v.split(/[-_]/)[0];
+    return MP_ALIASES[mp] || mp;
   }
   // Why the page counts as a conversation ('' = it does not). The usual sign is the "ID: <uuid>" line; the
   // query header or Customer messages under "Progress:" also count, so a missing or reformatted ID line
@@ -584,7 +642,7 @@
       if (!cur || !ln) continue;
       // abc-mlops's feedback badge ("NEGATIVE") is data, not message text (0.6.0).
       if (FEEDBACK.test(ln)) { cur.feedback = ln; continue; }
-      if (/^(Not annotated|Annotated|← Annotating|LLM Metadata:|Message Metadata:)/.test(ln)) continue;
+      if (BADGE_LINE.test(ln) || /^(Not annotated|Annotated|← Annotating|LLM Metadata:|Message Metadata:)/.test(ln)) continue;
       const kv = ln.match(/^(responseSource|llmIntent|llmWorkflow|primary_offline_sub_intent|Tool Invoked|Origin Page|Origin Sub-Page|Is Pill Message|Page Source URL):\s*(.*)$/);
       if (kv && cur.speaker === 'bot') { cur[map[kv[1]]] = kv[2]; continue; }
       if (/^Progress:|^\d+%$/.test(ln)) continue;
@@ -600,9 +658,11 @@
   const pickFeedback = (...vs) => vs.map(s).find((v) => v && v.toUpperCase() !== 'UNKNOWN') || vs.map(s).find((v) => v) || '';
   // Lines that are page furniture, never part of a message.
   const END_OF_CHAT = /^(Submit annotation|Annotating customer query #|Park for Later|Tool Invoked Accurate\b|HVA Category\b)/i;
+  // abc-mlops's status badge, sometimes with a check mark ("✓ Annotated"), is never message text (0.7.0).
+  const BADGE_LINE = /^[\s\u2713\u2714\u2611\u2705\u2717\u2718\u274C\u00D7\u2022\u00B7*-]*(?:not\s+)?annotated\s*$/i;
   // Safety net for any path: a message is cut at the first page-furniture line.
   function trimMessage(text) {
-    const lines = s(text).split('\n');
+    const lines = s(text).split('\n').filter((l) => !BADGE_LINE.test(l));
     const i = lines.findIndex((l) => END_OF_CHAT.test(l.trim()));
     return (i >= 0 ? lines.slice(0, i) : lines).join('\n').trim();
   }
@@ -1005,7 +1065,21 @@
       return { roles, extra };
     } catch (e) { return def; }
   }
-  function tagFields(rule, roles, mp, askerAlias) {
+  // 0.7.0 team split, same as the site's scopeOf: Admin = all; else the Scope column; else the team of the
+  // person's marketplaces when they are all in one team; else EU4/CA/MX.
+  function personScope(alias, roles) {
+    const mine = roles.filter((r) => r.Active === true && sv(r.Title).trim().toLowerCase() === alias).sort((a, b) => a.Id - b.Id);
+    if (mine.some((r) => sv(r.Role).trim() === 'Admin')) return 'all';
+    for (const r of mine) {
+      const s = sv(r.Scope).trim().toLowerCase().replace(/\s+/g, '');
+      if (s === 'all') return 'all';
+      if (s === 'us/uk/in' || s === 'us-uk-in') return 'us-uk-in';
+      if (s === 'eu4/ca/mx' || s === 'eu4-ca-mx') return 'eu4-ca-mx';
+    }
+    const teams = new Set(mine.flatMap((r) => sv(r.Marketplaces).split(/[;,\s]+/)).map((m) => MP_TEAM[m.trim().toUpperCase()]).filter(Boolean));
+    return teams.size === 1 ? [...teams][0] : 'eu4-ca-mx';
+  }
+  function tagFields(rule, roles, mp, askerAlias, split) {
     const active = roles.filter((r) => r.Active === true && sv(r.SlackMemberId).trim() !== '').sort((a, b) => a.Id - b.Id);
     const byAlias = (a) => active.find((r) => sv(r.Title).trim().toLowerCase() === a);
     const me = sv(askerAlias).trim().toLowerCase();
@@ -1023,13 +1097,15 @@
       if (!rule.roles.includes(r.Role) || sv(r.Title).trim().toLowerCase() === me) continue;
       const mps = sv(r.Marketplaces).split(/[;,\s]+/).map((x) => x.trim().toUpperCase()).filter((x) => x);
       if (r.Role !== 'Admin' && want && mps.length && !mps.includes(want)) continue;
+      // 0.7.0: with the team split on, only the marketplace's team (admins are all).
+      if (split && MP_TEAM[want]) { const s = personScope(sv(r.Title).trim().toLowerCase(), active); if (s !== 'all' && s !== MP_TEAM[want]) continue; }
       add(r.SlackMemberId);
     }
     const f = {};
     for (let i = 0; i < 10; i++) f['tag' + (i + 1)] = ids[i] ? '<@' + ids[i] + '>' : '';
     return f;
   }
-  function reminderPayload(d, due, roles, tagRule) {
+  function reminderPayload(d, due, roles, tagRule, split) {
     const active = roles.filter((r) => r.Active === true && sv(r.SlackMemberId).trim() !== '');
     const admin = active.find((r) => r.Role === 'Admin');
     if (!admin) return null; // same rule as the site: without an Admin nothing is claimed or sent
@@ -1047,7 +1123,7 @@
         message: 'asked a doubt that is still waiting. Any available auditor can take it. (Reminder ' + due.count + ' of ' + due.max + ')',
         recipient: admin.SlackMemberId,
         headline: note + 'has a doubt still waiting for an auditor (reminder ' + due.count + ' of ' + due.max + '). Fallback to' },
-        tagFields(tagRule, roles, d.Marketplace, askerA));
+        tagFields(tagRule, roles, d.Marketplace, askerA, split));
     }
     return { asker, recipient: admin.SlackMemberId, link, details,
       headline: note + 'has a doubt no auditor took after ' + due.count + ' reminders. Over to' };
@@ -1058,23 +1134,41 @@
     if (now - last < REMIND_EVERY_MS - 30 * 1000) return 0;
     GM_setValue(REMIND_LOCK, now);
     const set = {};
-    for (const r of await settingsQuery({ filter: "Title eq 'ReminderIntervalMin' or Title eq 'ReminderMaxCount' or Title eq 'AnyAuditorTags'" })) set[r.Title] = r.SettingValue;
+    for (const r of await settingsQuery({ filter: "Title eq 'ReminderIntervalMin' or Title eq 'ReminderMaxCount' or Title eq 'AnyAuditorTags' or Title eq 'TeamSplit' or Title eq 'AnyAuditorTags-USUKIN'" })) set[r.Title] = r.SettingValue;
     const rules = { intervalMin: numSetting(set.ReminderIntervalMin, 30, 5, 24 * 60), maxCount: Math.floor(numSetting(set.ReminderMaxCount, 3, 0, 20)) };
     if (rules.maxCount <= 0) return 0;
-    const items = await getItems('CT-Open', ['$filter=' + encodeURIComponent("AssignedTo eq 'ANY'"), '$top=5000'], Infinity);
-    const due = items.map((d) => [d, dueReminder(d, rules, now)]).filter((x) => x[1]);
-    if (!due.length) return 0;
-    const roles = await getItems('CT-Roles', ['$select=Id,Title,Role,SlackMemberId,Active,Marketplaces', '$top=5000'], Infinity);
-    let sent = 0;
-    for (const [d, r] of due) {
+    // 0.7.0: with TeamSplit On, every team's open list (each reminder goes to the marketplace's team channel).
+    const split = /^\s*on\s*$/i.test(sv(set.TeamSplit));
+    const lists = split ? OPEN_LISTS : ['CT-Open'];
+    const due = [];
+    for (const list of lists) {
+      let items;
       try {
-        const p = reminderPayload(d, r, roles, parseTagRule(set.AnyAuditorTags));
+        items = await getItems(list, ['$filter=' + encodeURIComponent("AssignedTo eq 'ANY'"), '$top=5000'], Infinity);
+      } catch (e) {
+        if (list === 'CT-Open') throw e;
+        console.warn('CT bridge: reminders skipped ' + list + ': ' + (e && e.message));
+        continue;
+      }
+      for (const d of items) { const r = dueReminder(d, rules, now); if (r) due.push([d, r, list]); }
+    }
+    if (!due.length) return 0;
+    // Scope only exists once the team split is set up, so ask for it only then.
+    const roles = await getItems('CT-Roles', ['$select=Id,Title,Role,SlackMemberId,Active,Marketplaces' + (split ? ',Scope' : ''), '$top=5000'], Infinity);
+    let sent = 0;
+    for (const [d, r, list] of due) {
+      try {
+        const team = split ? MP_TEAM[sv(d.Marketplace).trim().toUpperCase()] || 'eu4-ca-mx' : '';
+        const tags = team === 'us-uk-in' ? set['AnyAuditorTags-USUKIN'] : set.AnyAuditorTags;
+        const p = reminderPayload(d, r, roles, parseTagRule(tags), split);
         // Without an ETag the claim is not safe (two tabs could both send), so skip.
         if (!p || !d.__etag) continue;
+        if (team) p.team = team;
         const at = new Date(now).toISOString();
-        const text = r.kind === 'remind' ? 'Reminder ' + r.count + ' of ' + r.max + ' sent to #ct-clarifications' : 'No one took it: Admin pinged';
+        const channel = TEAM_CHANNEL[team] || TEAM_CHANNEL['eu4-ca-mx'];
+        const text = r.kind === 'remind' ? 'Reminder ' + r.count + ' of ' + r.max + ' sent to ' + channel : 'No one took it: Admin pinged';
         try {
-          await opSpUpdate({ list: 'CT-Open', id: d.Id, etag: d.__etag, fields: {
+          await opSpUpdate({ list, id: d.Id, etag: d.__etag, fields: {
             ReminderCount: r.kind === 'remind' ? r.count : r.count + 1, LastReminderAt: at,
             Thread: threadWith(d.Thread, { type: 'remind', by: 'ct-ask', at, text }) } });
         } catch (e) {
