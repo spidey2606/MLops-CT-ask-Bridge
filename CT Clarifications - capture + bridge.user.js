@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CT Clarifications - capture + bridge
 // @namespace    ct-clarifications
-// @version      0.7.2
+// @version      0.7.3
 // @homepageURL  https://ct-ask.beta.harmony.a2z.com/
 // @updateURL    https://ct-ask.beta.harmony.a2z.com/ct-bridge.user.js
 // @downloadURL  https://ct-ask.beta.harmony.a2z.com/ct-bridge.user.js
@@ -31,7 +31,8 @@
   // is not a marketplace, so the marketplace comes from the chat's store page (amazon.de -> DE) instead.
   // 0.7.2 (2026-12-19): an Admin who also answers (Auditor/SME row) answers for the team on that row's
   // Scope, e.g. Manish: Admin sees all, but only EU4/CA/MX doubts tag him. No Scope on the row = all, as before.
-  const SCRIPT_VERSION = '0.7.2';
+  // 0.7.3 (2026-12-19): the page may read SmeAskText (the "Ask an SME?" popup text an Admin sets in Settings).
+  const SCRIPT_VERSION = '0.7.3';
   // Where the Clarify button opens the site. Harmony beta is the live site for now; switch to
   // https://ct-ask.harmony.a2z.com/ only if prod is ever deployed.
   const CT_SITE_URL = 'https://ct-ask.beta.harmony.a2z.com/';
@@ -72,7 +73,9 @@
   const PUBLIC_SETTINGS = ['SlackChannel', 'AnyAuditorLabel', 'AppVersionMin', 'ReopenWindowHours',
     'ReminderIntervalMin', 'ReminderMaxCount', 'RejectReasons', 'FieldValueRules', 'AnyAuditorTags', 'TrendsSampleSize',
     // 0.7.0: release switches, the SharePoint group names for the access check, and the US/UK/IN Slack rows.
-    'TeamSplit', 'AuditorTime', 'TeamSpGroups', 'SlackChannel-USUKIN', 'AnyAuditorTags-USUKIN'];
+    'TeamSplit', 'AuditorTime', 'TeamSpGroups', 'SlackChannel-USUKIN', 'AnyAuditorTags-USUKIN',
+    // 0.7.3: "Ask an SME?" popup text.
+    'SmeAskText'];
   // 0.6.1: rows only the top admin may read or create (site domain/root.ts ROOT_ALIASES). Returned only when
   // the page names the row by Title and the signed-in alias is in ROOT_ALIASES, so normal loads never fetch it.
   const ROOT_SETTINGS = ['RootEditLog'];
