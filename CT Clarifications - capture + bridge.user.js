@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CT Clarifications - capture + bridge
 // @namespace    ct-clarifications
-// @version      0.7.1
+// @version      0.7.2
 // @homepageURL  https://ct-ask.beta.harmony.a2z.com/
 // @updateURL    https://ct-ask.beta.harmony.a2z.com/ct-bridge.user.js
 // @downloadURL  https://ct-ask.beta.harmony.a2z.com/ct-bridge.user.js
@@ -29,7 +29,9 @@
   const CONTRACT_VERSION = '0.3.0';
   // 0.7.1 (2026-12-19): marketplace fix. A language code in the abc-mlops header ("You are annotating EN")
   // is not a marketplace, so the marketplace comes from the chat's store page (amazon.de -> DE) instead.
-  const SCRIPT_VERSION = '0.7.1';
+  // 0.7.2 (2026-12-19): an Admin who also answers (Auditor/SME row) answers for the team on that row's
+  // Scope, e.g. Manish: Admin sees all, but only EU4/CA/MX doubts tag him. No Scope on the row = all, as before.
+  const SCRIPT_VERSION = '0.7.2';
   // Where the Clarify button opens the site. Harmony beta is the live site for now; switch to
   // https://ct-ask.harmony.a2z.com/ only if prod is ever deployed.
   const CT_SITE_URL = 'https://ct-ask.beta.harmony.a2z.com/';
@@ -583,7 +585,8 @@
     let chat = turns;
     if (!chat) { try { chat = buildTurns(); } catch (e) { chat = []; } }
     const fromPage = (chat || []).map((x) => mpFromUrl(x.pageSourceUrl)).find(Boolean);
-    return fromPage || parts[0] || '';
+    // A code that is no marketplace (EN is a language) is never saved; blank makes the annotator pick one.
+    return fromPage || '';
   }
   // Why the page counts as a conversation ('' = it does not). The usual sign is the "ID: <uuid>" line; the
   // query header or Customer messages under "Progress:" also count, so a missing or reformatted ID line
@@ -1125,6 +1128,18 @@
     const teams = new Set(mine.flatMap((r) => sv(r.Marketplaces).split(/[;,\s]+/)).map((m) => MP_TEAM[m.trim().toUpperCase()]).filter(Boolean));
     return teams.size === 1 ? [...teams][0] : 'eu4-ca-mx';
   }
+  // 0.7.2: which team someone answers for. A Scope on their Auditor/SME row wins (even for an Admin, who
+  // still sees everything); otherwise their personScope.
+  function answerScope(alias, roles) {
+    for (const r of roles) {
+      if (r.Active !== true || sv(r.Title).trim().toLowerCase() !== alias || (r.Role !== 'Auditor' && r.Role !== 'SME')) continue;
+      const s = sv(r.Scope).trim().toLowerCase().replace(/\s+/g, '');
+      if (s === 'all') return 'all';
+      if (s === 'us/uk/in' || s === 'us-uk-in') return 'us-uk-in';
+      if (s === 'eu4/ca/mx' || s === 'eu4-ca-mx') return 'eu4-ca-mx';
+    }
+    return personScope(alias, roles);
+  }
   function tagFields(rule, roles, mp, askerAlias, split) {
     const active = roles.filter((r) => r.Active === true && sv(r.SlackMemberId).trim() !== '').sort((a, b) => a.Id - b.Id);
     const byAlias = (a) => active.find((r) => sv(r.Title).trim().toLowerCase() === a);
@@ -1143,8 +1158,8 @@
       if (!rule.roles.includes(r.Role) || sv(r.Title).trim().toLowerCase() === me) continue;
       const mps = sv(r.Marketplaces).split(/[;,\s]+/).map((x) => x.trim().toUpperCase()).filter((x) => x);
       if (r.Role !== 'Admin' && want && mps.length && !mps.includes(want)) continue;
-      // 0.7.0: with the team split on, only the marketplace's team (admins are all).
-      if (split && MP_TEAM[want]) { const s = personScope(sv(r.Title).trim().toLowerCase(), active); if (s !== 'all' && s !== MP_TEAM[want]) continue; }
+      // 0.7.0: with the team split on, only the marketplace's team (admins are all unless their answer row says a team).
+      if (split && MP_TEAM[want]) { const s = answerScope(sv(r.Title).trim().toLowerCase(), active); if (s !== 'all' && s !== MP_TEAM[want]) continue; }
       add(r.SlackMemberId);
     }
     const f = {};
