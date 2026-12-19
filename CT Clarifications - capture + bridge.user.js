@@ -110,7 +110,18 @@
   // Reads that need each item's ETag (0.5.0): minimal metadata adds "odata.etag" per item.
   const MINMETA = { Accept: 'application/json;odata=minimalmetadata' };
   const parse = (r) => (r.responseText ? JSON.parse(r.responseText) : {});
-  const L = (t) => "/web/lists/getbytitle('" + t + "')";
+  // 0.7.0 (2026-12-19): lists are found by their web address, which SharePoint keeps when a list is
+  // renamed (e.g. CT-Open -> "CT-Open IX"). The names on the left are the names the site uses.
+  const LIST_URLS = {
+    'CT-Open': 'CTOpen', 'CT-Questions': 'CTQuestions',
+    'CT-Open-USUKIN': 'CTOpenUSUKIN', 'CT-Questions-USUKIN': 'CTQuestionsUSUKIN',
+    'CT-Open-Shared': 'CTOpenShared', 'CT-Questions-Shared': 'CTQuestionsShared',
+    'CT-Roles': 'CTRoles', 'CT-Settings': 'CTSettings', 'CT-Availability': 'CTAvailability',
+  };
+  const L = (t) => {
+    if (!LIST_URLS[t]) throw new Error('Unknown list: ' + t);
+    return "/web/GetList('/sites/CTClarifications/Lists/" + LIST_URLS[t] + "')";
+  };
 
   let digestCache = null;
   async function digest(force) {
@@ -451,10 +462,27 @@
     return v.draft;
   }
 
+  // 0.7.0 (2026-12-19): list health check (Admin > Teams). Read-only: the list's current SharePoint name,
+  // address, item count and columns. Top admin only, like the access check.
+  async function opSpListInfo(a) {
+    if (!(await isRootUser())) throw new Error('Only the top admin can check the lists');
+    const list = String(a.list || '');
+    if (!READ_LISTS.includes(list)) throw new Error('Unknown list: ' + list);
+    const info = parse(await req('GET', API + L(list) + '?$select=Title,ItemCount,RootFolder/ServerRelativeUrl&$expand=RootFolder', { headers: NOMETA }));
+    const fields = parse(await req('GET', API + L(list) + '/fields?$select=InternalName,Indexed&$filter=Hidden eq false&$top=500', { headers: NOMETA })).value || [];
+    return {
+      list,
+      title: String(info.Title || ''),
+      address: String((info.RootFolder && info.RootFolder.ServerRelativeUrl) || ''),
+      itemCount: Number(info.ItemCount) || 0,
+      fields: fields.map((f) => ({ name: String(f.InternalName || ''), indexed: f.Indexed === true })),
+    };
+  }
+
   const OPS = {
     whoami: opWhoami, getDraft: opGetDraft, spQuery: opSpQuery, spCreate: opSpCreate, spUpdate: opSpUpdate, spDelete: opSpDelete,
     slack: opSlack, spRecycle: opSpRecycle, spRecycleBin: opSpRecycleBin, spRestore: opSpRestore,
-    spGroupUsers: opSpGroupUsers,
+    spGroupUsers: opSpGroupUsers, spListInfo: opSpListInfo,
   };
 
   function isBridgePage() {
