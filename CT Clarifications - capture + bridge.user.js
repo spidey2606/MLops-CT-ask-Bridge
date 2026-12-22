@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CT Clarifications - capture + bridge
 // @namespace    ct-clarifications
-// @version      0.7.3
+// @version      0.7.4
 // @homepageURL  https://ct-ask.beta.harmony.a2z.com/
 // @updateURL    https://ct-ask.beta.harmony.a2z.com/ct-bridge.user.js
 // @downloadURL  https://ct-ask.beta.harmony.a2z.com/ct-bridge.user.js
@@ -32,7 +32,12 @@
   // 0.7.2 (2026-12-19): an Admin who also answers (Auditor/SME row) answers for the team on that row's
   // Scope, e.g. Manish: Admin sees all, but only EU4/CA/MX doubts tag him. No Scope on the row = all, as before.
   // 0.7.3 (2026-12-19): the page may read SmeAskText (the "Ask an SME?" popup text an Admin sets in Settings).
-  const SCRIPT_VERSION = '0.7.3';
+  // 0.7.4 (2026-12-22): (1) Firefox: React's data is read through the page's own view of each element, so
+  // links and field values are captured there too (before, Firefox fell back to the page text and lost link
+  // URLs). (2) With two chats on the page (abc-mlops parks one), the chat on screen is read. (3) A reminder
+  // pass carries on when CT-Open cannot be read (US/UK/IN people), so their reminders still go out. (4)
+  // US/UK/IN reminders carry the marketplace marker in tag1 (<@U-UK>), like the site's posts (12-21b).
+  const SCRIPT_VERSION = '0.7.4';
   // Where the Clarify button opens the site. Harmony beta is the live site for now; switch to
   // https://ct-ask.harmony.a2z.com/ only if prod is ever deployed.
   const CT_SITE_URL = 'https://ct-ask.beta.harmony.a2z.com/';
@@ -608,27 +613,46 @@
     const m = bodyText().match(/ID:\s*[0-9a-f-]{36}\s*\n([\s\S]*?)\n\s*Progress:/i);
     return m ? m[1].split('\n').map((s) => s.trim()).filter(Boolean).join(', ') : '';
   }
+  // 0.7.4: Firefox. Tampermonkey there may run this script in its sandbox (abc-mlops's CSP stops it running
+  // in the page), where properties the page adds to an element, such as React's __reactFiber$..., are
+  // hidden. wrappedJSObject is the element as the page sees it; other browsers have no such property.
+  const pageEl = (el) => (el && el.wrappedJSObject) || el;
+  // On screen: has a size and overlaps the window (a parked chat may keep its size but sit off-screen).
+  const isShown = (el) => {
+    try {
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0 && r.top < window.innerHeight && r.left < window.innerWidth;
+    } catch (e) { return false; }
+  };
+  // Array.from copies a page array into this script's world first, so no page function is handed a
+  // callback from the sandbox (Firefox refuses that).
+  const kids = (ch) => Array.from(ch).flat();
+  function chatListFiber(d) {
+    const e = pageEl(d);
+    const k = Object.keys(e).find((x) => x.startsWith('__reactFiber'));
+    if (!k) return null;
+    const p = e[k] && e[k].memoizedProps;
+    const ch = p && p.children;
+    if (!Array.isArray(ch)) return null;
+    const f = kids(ch);
+    return f.length && f[0] && f[0].props && f[0].props.message && 'messageIndex' in f[0].props.message ? e[k] : null;
+  }
   function messagesFromReact() {
-    const host = [...document.querySelectorAll('div')].find((d) => {
-      const k = Object.keys(d).find((x) => x.startsWith('__reactFiber'));
-      if (!k) return false;
-      const p = d[k] && d[k].memoizedProps;
-      const ch = p && p.children;
-      if (!Array.isArray(ch)) return false;
-      const f = ch.flat();
-      return f.length && f[0] && f[0].props && f[0].props.message && 'messageIndex' in f[0].props.message;
-    });
-    if (!host) return messagesFromFiberTree();
-    const k = Object.keys(host).find((x) => x.startsWith('__reactFiber'));
-    return host[k].memoizedProps.children.flat().map((c) => c && c.props && c.props.message).filter(Boolean);
+    // 0.7.4: abc-mlops can keep a parked chat in the page next to the one on screen; read the one on screen.
+    const hosts = [];
+    for (const d of document.querySelectorAll('div')) { const f = chatListFiber(d); if (f) hosts.push([d, f]); }
+    if (!hosts.length) return messagesFromFiberTree();
+    const host = hosts.find(([d]) => isShown(d)) || hosts[0];
+    return kids(host[1].memoizedProps.children).map((c) => c && c.props && c.props.message).filter(Boolean);
   }
   // React's own tree, reached from the page's root element (0.5.2). A page translator (C-Ops Page Translator,
   // Google Translate) can rebuild the chat's HTML; the new elements carry no React data, but React's tree still
   // holds every message, untranslated. Messages come back in page order, each once.
   function reactRootFiber() {
     const cands = [document.getElementById('root'), document.getElementById('app'), ...document.body.children];
-    for (const el of cands) {
-      if (!el) continue;
+    for (const c of cands) {
+      if (!c) continue;
+      const el = pageEl(c);
       const k = Object.keys(el).find((x) => x.startsWith('__reactContainer'));
       if (k && el[k]) return el[k].stateNode && el[k].stateNode.current ? el[k].stateNode.current : el[k];
     }
@@ -1143,6 +1167,15 @@
     }
     return personScope(alias, roles);
   }
+  // 0.7.4: same as the site's mpMarker (notifier.ts): with the team split on, a US/UK/IN doubt's tag1 is the
+  // marketplace ("U-UK", GB -> UK) so the Slack workflow can ping only that marketplace; people move to tag2+.
+  // 0.7.4: GB and UK are one marketplace, as on the site (normMp).
+  const normMpCode = (v) => { const m = sv(v).trim().toUpperCase(); return m === 'GB' ? 'UK' : m; };
+  function mpMarker(mp, split) {
+    if (!split) return '';
+    const m = normMpCode(mp);
+    return /^[A-Z]{2}$/.test(m) && MP_TEAM[m] === 'us-uk-in' ? 'U-' + m : '';
+  }
   function tagFields(rule, roles, mp, askerAlias, split) {
     const active = roles.filter((r) => r.Active === true && sv(r.SlackMemberId).trim() !== '').sort((a, b) => a.Id - b.Id);
     const byAlias = (a) => active.find((r) => sv(r.Title).trim().toLowerCase() === a);
@@ -1150,16 +1183,17 @@
     const seen = new Set();
     const ids = [];
     const add = (id) => { const k = sv(id).trim(); if (k && !seen.has(k)) { seen.add(k); ids.push(k); } };
+    add(mpMarker(mp, split));
     const mine = me ? byAlias(me) : null;
     if (mine) seen.add(sv(mine.SlackMemberId).trim());
     for (const x of rule.extra) {
       if (isSlackId(x)) add(x);
       else { const m = byAlias(x); if (m) add(m.SlackMemberId); }
     }
-    const want = sv(mp).trim().toUpperCase();
+    const want = normMpCode(mp);
     for (const r of active) {
       if (!rule.roles.includes(r.Role) || sv(r.Title).trim().toLowerCase() === me) continue;
-      const mps = sv(r.Marketplaces).split(/[;,\s]+/).map((x) => x.trim().toUpperCase()).filter((x) => x);
+      const mps = sv(r.Marketplaces).split(/[;,\s]+/).map(normMpCode).filter((x) => x);
       if (r.Role !== 'Admin' && want && mps.length && !mps.includes(want)) continue;
       // 0.7.0: with the team split on, only the marketplace's team (admins are all unless their answer row says a team).
       if (split && MP_TEAM[want]) { const s = answerScope(sv(r.Title).trim().toLowerCase(), active); if (s !== 'all' && s !== MP_TEAM[want]) continue; }
@@ -1210,7 +1244,9 @@
       try {
         items = await getItems(list, ['$filter=' + encodeURIComponent("AssignedTo eq 'ANY'"), '$top=5000'], Infinity);
       } catch (e) {
-        if (list === 'CT-Open') throw e;
+        // 0.7.4: with the team split on, CT-Open is not readable for US/UK/IN people (403); carry on with
+        // the lists they can read. Without the split CT-Open is the only list, so its failure still counts.
+        if (list === 'CT-Open' && !(split && /HTTP 403/.test(sv(e && e.message)))) throw e;
         console.warn('CT bridge: reminders skipped ' + list + ': ' + (e && e.message));
         continue;
       }
